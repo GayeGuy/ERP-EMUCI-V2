@@ -90,6 +90,10 @@ define('SESSION_LIFETIME', 28800);
 // recharge simplement au retour sans passer par la déconnexion) — ce garde-
 // fou tranche sur la dernière requête reçue, indépendamment du JS.
 define('INACTIVITY_TIMEOUT', 900);   // 15 min — cf. le même délai côté JS dans templates/footer.php
+// Livreur : il roule souvent plus de 15 min entre l'enlèvement et la
+// livraison, téléphone en poche ; il ne voit que les commandes qu'on lui
+// confie. Cf. session_delai_inactivite() (includes/session.php).
+define('INACTIVITY_TIMEOUT_LIVREUR', 8 * 3600);
 
 function get_db(): PDO {
     static $pdo = null;
