@@ -36,7 +36,8 @@ RUN echo "variables_order = EGPCS" >> /usr/local/etc/php/php.ini \
     && echo "expose_php = Off" >> /usr/local/etc/php/php.ini \
     && echo "upload_max_filesize = 50M" >> /usr/local/etc/php/php.ini \
     && echo "post_max_size = 55M" >> /usr/local/etc/php/php.ini \
-    && echo "memory_limit = 256M" >> /usr/local/etc/php/php.ini
+    && echo "memory_limit = 256M" >> /usr/local/etc/php/php.ini \
+    && echo "session.gc_maxlifetime = 32400" >> /usr/local/etc/php/php.ini
 
 # Installer Composer
 COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
