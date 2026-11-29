@@ -158,6 +158,22 @@ function cis_dispo_sortie(array $l, int $site_id): int {
     return intdiv(max(0, cis_stock_site($l, $site_id) - cis_promis_site($l, $site_id)), $u);
 }
 
+/**
+ * Rouleaux : films déjà demandés à un site par des sorties diverses pas
+ * encore enlevées dont les bobines ne sont pas encore choisies (une fois
+ * choisies, elles sont réservées et sortent déjà des films cessibles).
+ * Les lignes de rouleaux d'une sortie diverse sont comptées en films.
+ */
+function cis_films_promis_site(array $l, int $site_id): int {
+    if (!cis_actif() || !cmdbob_est_rouleau($l['type_article'] ?? '') || empty($l['article_id'])) return 0;
+    return (int)db_fetch_value(
+        "SELECT COALESCE(SUM(cl.quantite),0) FROM commande_lignes cl JOIN commandes c ON c.id = cl.commande_id
+         WHERE c.site_source_id=? AND c.statut IN ('en_attente_livraison','prete_enlevement')
+           AND cl.statut_ligne='valide' AND cl.type_article IN " . CMDBOB_TYPES_SQL . " AND cl.article_id=?"
+        . (cmdbob_actif() ? " AND NOT EXISTS (SELECT 1 FROM commande_ligne_bobines clb WHERE clb.commande_ligne_id=cl.id AND clb.statut='assigne')" : ""),
+        [$site_id, (int)$l['article_id']]);
+}
+
 /** Stock de la ligne chez un site, pour le gestionnaire : films restants cessibles, ou stock suivi (unité du stock). */
 function cis_stock_site(array $l, int $site_id): int {
     if (cmdbob_est_rouleau($l['type_article'] ?? '')) {

@@ -578,7 +578,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         foreach (cis_sites_sources((int)$l['cmd_site']) as $s) {
             // Rouleaux : films cessibles ; sinon disponible dans l'unité de la
             // ligne, déduction faite des autres sorties diverses en cours.
-            $st = cmdbob_est_rouleau($l['type_article']) ? cis_stock_site($l, (int)$s['id']) : cis_dispo_sortie($l, (int)$s['id']);
+            // Rouleaux : films cessibles moins ceux déjà demandés (bobines pas encore choisies).
+            $st = cmdbob_est_rouleau($l['type_article'])
+                ? max(0, cis_stock_site($l, (int)$s['id']) - cis_films_promis_site($l, (int)$s['id']))
+                : cis_dispo_sortie($l, (int)$s['id']);
             if ($st > 0) $out[] = ['id' => (int)$s['id'], 'nom' => $s['nom'], 'stock' => $st,
                                    'unite' => cmdbob_est_rouleau($l['type_article']) ? cmdbob_mot($l) : $l['unite']];
         }
@@ -632,6 +635,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
                 // pas plus que le disponible du site — stock moins les autres
                 // sorties diverses en cours, dans l'unité de la ligne : sinon
                 // l'enlèvement échouerait.
+                // Verrou sur le stock du site : deux demandes simultanées vers ce
+                // stock passent l'une après l'autre (la seconde voit la première).
+                if (!cmdbob_est_rouleau($l['type_article'])) rcp_stock($l, $src, true);
                 if (!cmdbob_est_rouleau($l['type_article']) && ($st = cis_dispo_sortie($l, $src)) < $qte)
                     throw new Exception("$src_nom n'a que $st {$l['unite']} de « {$l['libelle']} » de disponible(s)"
                         . " (stock moins les sorties diverses en cours) : $qte demandé(s).");

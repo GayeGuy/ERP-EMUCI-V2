@@ -1364,7 +1364,8 @@ la commande n'est pas expédiée.
   que sans photo du livreur.
 - **Visibilité** : le livreur voit les commandes qu'on lui confie, le
   magasinier celles dont une ligne part de son entrepôt (`cmd_visible()`,
-  `cflux_sql_concerne_entrepot()` : les lignes de rouleaux validées d'une
+  `cflux_sql_concerne_entrepot()` : les lignes de rouleaux validées et non
+  vidées (quantité > 0) d'une
   commande au dépôt validée comptent pour l'entrepôt même sans répartition,
   cas des commandes validées avant la migration). Sans la migration, l'ancien circuit (expédition en
   une fois par le gestionnaire, `emettre_livraison`) reste en place ; avec
@@ -1420,7 +1421,12 @@ fournisseur), `commande_origine_id` (commande d'origine), `motif_inter_site`,
   films (`cis_ligne_en_films()`). Si plus rien ne reste à expédier, la
   commande d'origine passe `livre` (« Entièrement servie par sorties
   diverses ») ; sinon `cflux_verifier_prete()` (une ligne vidée peut rendre
-  la commande prête). `sd_sites` donne au magasin le stock de chaque site.
+  la commande prête). `sd_sites` donne au magasin le disponible de chaque
+  site (rouleaux : films cessibles moins `cis_films_promis_site()`, les
+  films demandés par des sorties diverses dont les bobines ne sont pas
+  encore choisies). Le stock du site source est verrouillé pendant le
+  contrôle (`rcp_stock(…, true)`) : deux demandes simultanées passent l'une
+  après l'autre.
 - **Acceptation** (coordinateur du site fournisseur, ou administrateur) :
   `accepter_sortie` renseigne `accepte_at` ; sans elle, ni choix des bobines
   (`cmd_peut_choisir_bob()`), ni enlèvement. `refuser_sortie` (motif) passe
