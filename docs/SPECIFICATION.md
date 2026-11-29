@@ -1364,9 +1364,9 @@ la commande n'est pas expédiée.
   que sans photo du livreur.
 - **Visibilité** : le livreur voit les commandes qu'on lui confie, le
   magasinier celles dont une ligne part de son entrepôt (`cmd_visible()`,
-  `cflux_sql_concerne_entrepot()` : les rouleaux d'une commande au dépôt
-  comptent pour l'entrepôt même sans répartition, cas des commandes validées
-  avant la migration). Sans la migration, l'ancien circuit (expédition en
+  `cflux_sql_concerne_entrepot()` : les lignes de rouleaux validées d'une
+  commande au dépôt validée comptent pour l'entrepôt même sans répartition,
+  cas des commandes validées avant la migration). Sans la migration, l'ancien circuit (expédition en
   une fois par le gestionnaire, `emettre_livraison`) reste en place ; avec
   elle, `emettre_livraison` est refusée.
 
@@ -1408,8 +1408,10 @@ fournisseur), `commande_origine_id` (commande d'origine), `motif_inter_site`,
 - **Création** (fonction Magasin, action `sortie_diverse`) : ligne validée,
   répartition `[{site_source_id, quantite}]` entre un ou plusieurs sites en
   une transaction — sites distincts, au moins 1 chacun, total au plus égal à
-  la quantité restante de la ligne, hors rouleaux au plus le stock du site
-  (`cis_stock_site()`), types cédables (`bobine`,
+  la quantité restante de la ligne, hors rouleaux au plus le disponible du
+  site (`cis_dispo_sortie()` : stock moins `cis_promis_site()`, les lignes
+  des sorties diverses vers ce site pas encore enlevées, ramené à l'unité de
+  la ligne par `rcp_unites()`), types cédables (`bobine`,
   `vignette`, `rivet`, `pmma`, `article` hors équipements,
   `cis_controle_ligne()`), pas de bobines déjà choisies sur la ligne. Une
   commande liée par site fournisseur tant qu'elle n'est pas acceptée (une

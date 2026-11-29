@@ -126,7 +126,39 @@ function cis_qte_vers_origine(array $origine, int $qte_enfant): int {
     return $qte_enfant;
 }
 
-/** Stock de la ligne chez un site, pour le gestionnaire : films restants cessibles, ou stock suivi. */
+/**
+ * Déjà promis par un site, dans l'unité du stock : lignes des sorties
+ * diverses vers ce site pas encore enlevées (à accepter, à préparer,
+ * prêtes), pour le même stock (article, type de rivet, type de PMMA).
+ * Une ligne préparée compte pour sa quantité préparée.
+ */
+function cis_promis_site(array $l, int $site_id): int {
+    $cle = rcp_cle_stock($l);
+    if (!$cle || !cis_actif()) return 0;
+    $promis = 0;
+    foreach (db_fetch_all(
+        "SELECT cl.* FROM commande_lignes cl JOIN commandes c ON c.id = cl.commande_id
+         WHERE c.site_source_id=? AND c.statut IN ('en_attente_livraison','prete_enlevement')
+           AND cl.statut_ligne='valide' AND cl.type_article=?", [$site_id, $l['type_article']]) as $x) {
+        if (rcp_cle_stock($x) !== $cle) continue;
+        $q = !empty($x['prepare_at']) ? (int)$x['quantite_livree'] : (int)$x['quantite'];
+        $promis += rcp_unites($x, max(0, $q));
+    }
+    return $promis;
+}
+
+/**
+ * Disponible chez un site pour une sortie diverse, DANS L'UNITÉ DE LA LIGNE
+ * (hors rouleaux) : stock suivi moins ce qui est déjà promis à d'autres
+ * sorties diverses, ramené à l'unité de la ligne (une ligne PMMA en cartons
+ * se compte en cartons entiers).
+ */
+function cis_dispo_sortie(array $l, int $site_id): int {
+    $u = max(1, rcp_unites($l, 1));
+    return intdiv(max(0, cis_stock_site($l, $site_id) - cis_promis_site($l, $site_id)), $u);
+}
+
+/** Stock de la ligne chez un site, pour le gestionnaire : films restants cessibles, ou stock suivi (unité du stock). */
 function cis_stock_site(array $l, int $site_id): int {
     if (cmdbob_est_rouleau($l['type_article'] ?? '')) {
         if (empty($l['article_id'])) return 0;
