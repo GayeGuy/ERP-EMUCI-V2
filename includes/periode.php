@@ -343,8 +343,9 @@ function periode_selecteur_comparaison(array $P, array $C, string $classe = 'mon
  * utilisent periode_contexte(), afin que l'utilisateur retrouve le
  * meme controle d'une page a l'autre.
  * $extra : champs caches a reporter (site, filtres propres a la page).
+ * $types : granularites proposees (cles de $opts), toutes par defaut.
  */
-function periode_selecteur(array $p, array $extra = [], string $classe = 'month-inp'): string {
+function periode_selecteur(array $p, array $extra = [], string $classe = 'month-inp', ?array $types = null): string {
     $h = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
     $out = '';
     foreach ($extra as $k => $v) {
@@ -352,6 +353,7 @@ function periode_selecteur(array $p, array $extra = [], string $classe = 'month-
     }
     $opts = ['journalier'=>'Journalier','hebdomadaire'=>'Hebdomadaire',
              'mensuel'=>'Mensuel','annuel'=>'Annuel'];
+    if ($types !== null) $opts = array_intersect_key($opts, array_flip($types));
     $out .= '<select name="periode" class="'.$h($classe).'" onchange="this.form.submit()"'
           . ' title="Type de période" style="min-width:118px">';
     foreach ($opts as $k => $lbl) {
