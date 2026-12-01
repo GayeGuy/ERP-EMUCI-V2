@@ -238,6 +238,34 @@ function periode_comparaison(array $P): array {
 }
 
 /**
+ * Liste des semaines (« S38 · 14/09 → 20/09 »), de la semaine en cours (ou
+ * de la semaine choisie si elle est posterieure) jusqu'a la premiere semaine
+ * de l'annee du premier point, groupees par annee ISO. La valeur transmise
+ * est le lundi de la semaine, ce que periode_contexte() lit dans `jour`.
+ * Le champ natif `type=week` n'existe ni sous Firefox ni sous Safari.
+ */
+function periode_liste_semaines(array $P, string $nom, string $choisi, string $classe = 'month-inp'): string {
+    $h = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
+    $fin = max(date('Y-m-d', strtotime('monday this week')), $choisi);
+    $deb = date('Y-m-d', strtotime($P['annee_min'] . '-01-01 monday this week'));
+    $o = '<select name="' . $h($nom) . '" class="' . $h($classe) . '" onchange="this.form.submit()"'
+       . ' aria-label="Choisir la semaine">';
+    $groupe = null;
+    for ($l = $fin; $l >= $deb; $l = date('Y-m-d', strtotime($l . ' -7 days'))) {
+        $an = date('o', strtotime($l));
+        if ($an !== $groupe) {
+            if ($groupe !== null) $o .= '</optgroup>';
+            $o .= '<optgroup label="' . $h($an) . '">';
+            $groupe = $an;
+        }
+        $o .= '<option value="' . $l . '"' . ($l === $choisi ? ' selected' : '') . '>S'
+            . (int)date('W', strtotime($l)) . ' · ' . date('d/m', strtotime($l)) . ' → '
+            . date('d/m', strtotime($l . ' +6 days')) . '</option>';
+    }
+    return $o . ($groupe !== null ? '</optgroup>' : '') . '</select>';
+}
+
+/**
  * Selecteur de periode avec comparaison — type, periode analysee (A),
  * mode de comparaison, et periode B quand elle est choisie librement.
  *
@@ -251,25 +279,7 @@ function periode_selecteur_comparaison(array $P, array $C, string $classe = 'mon
     $h = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
     $sub = ' onchange="this.form.submit()"';
 
-    $semaines = function (string $nom, string $choisi) use ($P, $h, $classe, $sub): string {
-        $fin = max(date('Y-m-d', strtotime('monday this week')), $choisi);
-        $deb = date('Y-m-d', strtotime($P['annee_min'] . '-01-01 monday this week'));
-        $o = '<select name="' . $h($nom) . '" class="' . $h($classe) . '"' . $sub
-           . ' aria-label="Choisir la semaine">';
-        $groupe = null;
-        for ($l = $fin; $l >= $deb; $l = date('Y-m-d', strtotime($l . ' -7 days'))) {
-            $an = date('o', strtotime($l));
-            if ($an !== $groupe) {
-                if ($groupe !== null) $o .= '</optgroup>';
-                $o .= '<optgroup label="' . $h($an) . '">';
-                $groupe = $an;
-            }
-            $o .= '<option value="' . $l . '"' . ($l === $choisi ? ' selected' : '') . '>S'
-                . date('W', strtotime($l)) . ' · ' . date('d/m', strtotime($l)) . ' → '
-                . date('d/m', strtotime($l . ' +6 days')) . '</option>';
-        }
-        return $o . ($groupe !== null ? '</optgroup>' : '') . '</select>';
-    };
+    $semaines = fn(string $nom, string $choisi): string => periode_liste_semaines($P, $nom, $choisi, $classe);
     $annees = function (string $nom, int $choisi, string $aria) use ($P, $h, $classe, $sub): string {
         $o = '<select name="' . $h($nom) . '" class="' . $h($classe) . '"' . $sub
            . ' aria-label="' . $h($aria) . '">';
@@ -370,10 +380,11 @@ function periode_selecteur(array $p, array $extra = [], string $classe = 'month-
     } elseif ($p['periode'] === 'mensuel') {
         $out .= '<input type="month" name="mois" value="'.$h($p['mois']).'" class="'.$h($classe)
               . '" onchange="this.form.submit()" aria-label="Choisir le mois">';
+    } elseif ($p['periode'] === 'hebdomadaire') {
+        $out .= periode_liste_semaines($p, 'jour', $p['du'], $classe);
     } else {
-        $lbl = $p['periode']==='hebdomadaire' ? 'Choisir une date dans la semaine' : 'Choisir le jour';
         $out .= '<input type="date" name="jour" value="'.$h($p['jour']).'" class="'.$h($classe)
-              . '" onchange="this.form.submit()" aria-label="'.$h($lbl).'">';
+              . '" onchange="this.form.submit()" aria-label="Choisir le jour">';
     }
     return $out;
 }
