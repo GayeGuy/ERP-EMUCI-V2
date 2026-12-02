@@ -1,0 +1,11 @@
+-- ============================================================
+--  Rapport journalier informatique : nombre d'équipements endommagés.
+--  Idempotente. 2026-12-02
+-- ============================================================
+--  Les cases du rapport (opérationnels, endommagés, en maintenance, hors
+--  service) se répartissent désormais tous les équipements du site : leur
+--  somme redonne le total. Les équipements « Endommagé » n'étaient comptés
+--  nulle part. Tant que cette migration n'est pas passée, la page
+--  fonctionne sans la case « Endommagés ».
+-- ============================================================
+ALTER TABLE rapports_journaliers_info ADD COLUMN IF NOT EXISTS nb_equip_endommage integer DEFAULT 0;
