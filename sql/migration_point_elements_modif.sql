@@ -1,0 +1,12 @@
+-- ============================================================
+--  Point journalier : éléments désignés dans une demande de modification.
+--  Idempotente. 2026-12-03
+-- ============================================================
+--  Le superviseur coche les éléments du point à corriger (véhicules,
+--  films, rivets, PMMA…) ; le chef de site les voit en tête du point et
+--  dans le formulaire. Clés séparées par des virgules (cf.
+--  PJ_ELEMENTS_MODIF dans pages/operations/point_journalier.php).
+--  Tant que cette migration n'est pas passée, les éléments sont écrits en
+--  tête du motif.
+-- ============================================================
+ALTER TABLE op_points_journaliers ADD COLUMN IF NOT EXISTS elements_modif varchar(255) DEFAULT NULL;
