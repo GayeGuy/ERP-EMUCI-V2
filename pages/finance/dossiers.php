@@ -151,7 +151,7 @@ if ($pret) {
     $lignes = db_fetch_all(
         "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
                 montant_dossier, montant_attendu, montant_reconcilie, code_rec, ecart, etape, paye_par_bon,
-                " . implode(', ', array_keys(fin_anomalies()))) . "
+                " . (fin_paiements_pret() ? 'montant_caisse, montant_paye, reste_a_payer, ' : '') . implode(', ', array_keys(fin_anomalies()))) . "
          FROM fin_dossiers WHERE $where
          ORDER BY " . fin_periode_sql($f['periode']) . " DESC NULLS LAST, cle LIMIT $par_page OFFSET " . (($page - 1) * $par_page), $params);
     $couverture = fin_couverture();
@@ -213,7 +213,7 @@ include __DIR__ . '/../../templates/header.php';
 .fin-tp-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .fin-tp-form select,.fin-tp-form input{padding:7px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:inherit;background:white}
 .fin-tp-form input{flex:1;min-width:220px}
-.fin-pill.alerte{background:#ffedd5;color:#9a3412}.fin-pill.bon{background:#e0f2fe;color:#075985}
+.fin-pill.alerte{background:#ffedd5;color:#9a3412}.fin-pill.reliquat{background:#fef3c7;color:#92400e}.fin-pill.solde{background:#dcfce7;color:#166534}.fin-pill.bon{background:#e0f2fe;color:#075985}
 .fin-ecart-neg{color:#b91c1c;font-weight:700}.fin-ecart-pos{color:#b45309;font-weight:700}
 .fin-modal-bg{display:none;position:fixed;inset:0;background:rgba(6,3,58,.45);z-index:2000;align-items:flex-start;justify-content:center;padding:24px 16px;overflow-y:auto}
 .fin-modal-bg.open{display:flex}
@@ -430,7 +430,9 @@ include __DIR__ . '/../../templates/header.php';
             $v = fin_colonne_valeur($c, $l);
             $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Immatriculation', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')
                 . (!empty($g[3]) ? ' fige fige-' . ($i + 1) : '')); ?>
-        <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?><?= !empty($g[3]) && $v !== null && $v !== '' ? ' title="' . h($v) . '"' : '' ?>><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?></td>
+        <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?><?= !empty($g[3]) && $v !== null && $v !== '' ? ' title="' . h($v) . '"' : '' ?>><?php
+            if ($c[0] === 'Situation' && $v !== null): ?><span class="fin-pill <?= fin_reliquat($l)[1] ?>"><?= h($v) ?></span><?php
+            else: ?><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?><?php endif; ?></td>
         <?php endforeach; endforeach; ?>
       </tr>
     <?php endforeach; ?>
@@ -460,11 +462,18 @@ include __DIR__ . '/../../templates/header.php';
         <td><?= fmt_date($l['date_reception']) ?></td>
         <td><?= fmt_date($l['date_pose']) ?></td>
         <td style="text-align:right"><?= fin_fcfa($l['montant_attendu']) ?></td>
-        <td style="text-align:right"><?= $l['montant_reconcilie'] !== null ? fin_fcfa($l['montant_reconcilie']) : '—' ?></td>
+        <?php // BKE / KGO : plus de réconciliation, le client paie le reliquat en caisse.
+              $hors_rec = ($l['reste_a_payer'] ?? null) !== null && $l['montant_reconcilie'] === null; ?>
+        <td style="text-align:right"><?= $l['montant_reconcilie'] !== null ? fin_fcfa($l['montant_reconcilie']) : ($hors_rec ? '<span class="fin-sub">sans réconciliation</span>' : '—') ?></td>
         <td style="text-align:right" class="<?= $l['ecart'] !== null && (float)$l['ecart'] != 0 ? ((float)$l['ecart'] < 0 ? 'fin-ecart-neg' : 'fin-ecart-pos') : '' ?>">
           <?= $l['ecart'] !== null && (float)$l['ecart'] != 0 ? ((float)$l['ecart'] > 0 ? '+' : '') . fin_fcfa($l['ecart']) : '—' ?></td>
         <td><span class="fin-pill <?= h($l['etape'] ?? '') ?>"><?= h(FIN_ETAPES[$l['etape']] ?? '—') ?></span>
           <?php if ($l['paye_par_bon']): ?><span class="fin-pill bon">Bon</span><?php endif; ?>
+          <?php // Reliquat BKE / KGO : reste dû au prix homologué, ou payé en caisse.
+          $rq = fin_reliquat($l); $reliquat = $rq && $rq[1] === 'reliquat';
+          if ($rq): ?>
+          <span class="fin-pill <?= $rq[1] ?>" title="Prix homologué <?= fin_fcfa($l['montant_attendu']) ?> FCFA, déjà payé <?= fin_fcfa((float)($l['montant_paye'] ?? 0)) ?> FCFA"><?= h($rq[0]) ?><?= $reliquat ? ' : ' . fin_fcfa($l['reste_a_payer']) : '' ?></span>
+          <?php endif; ?>
           <?php foreach (fin_anomalies() as $k => $al): if ($l[$k]): ?><span class="fin-pill alerte"><?= h($al) ?></span><?php endif; endforeach; ?>
         </td>
       </tr>

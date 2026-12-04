@@ -135,10 +135,11 @@ const FIN_ANOMALIES = [
 ];
 
 // Anomalies disponibles : celles des bons concessionnaire une fois la
-// migration_finance_04 passée.
+// migration_finance_04 passée. Pas de « posé avec un reste à payer » : la pose
+// est bloquée tant qu'un reliquat BKE / KGO est impayé — un posé avec un reste
+// est un ancien dossier, payé à l'ancien prix.
 function fin_anomalies(): array {
     return FIN_ANOMALIES + (fin_bons_pret() ? ['a_ecart_bon' => 'Prix du bon ≠ montant attendu'] : [])
-        + (fin_paiements_pret() ? ['a_reliquat' => 'Posé avec un reste à payer'] : [])
         + (fin_trop_percu_pret() ? ['a_trop_percu' => 'Trop-perçu à traiter'] : []);
 }
 
@@ -1846,6 +1847,14 @@ function fin_tableau_colonnes(): array {
             ['Montant réconcilié', $si('est_reconcilie', 'montant_reconcilie'), 'num', 12],
             ['Date réconciliée', $si('est_reconcilie', 'date_reconciliation'), 'date', 12],
         ]],
+        // BKE / KGO : reliquat ou prix plein payé en caisse, au lieu de la réconciliation.
+        ...(fin_paiements_pret() ? [['Caisse', [
+            ['Situation', fn($d) => fin_reliquat($d)[0] ?? null, 'txt', 18],
+            ['Payé en caisse', 'montant_caisse', 'num', 12],
+            ['Date caisse', 'date_paiement_caisse', 'date', 12],
+            ['Montant payé', fn($d) => fin_reliquat($d) ? $d['montant_paye'] : null, 'num', 12],
+            ['Reste à payer', fn($d) => fin_reliquat($d) && (float)$d['reste_a_payer'] > 0 ? $d['reste_a_payer'] : null, 'num', 12],
+        ]]] : []),
         ['Production', [
             ["Date d'installation", 'date_installation', 'date', 12],
             ['Statut', 'statut_brique', 'txt', 26],
@@ -1854,6 +1863,25 @@ function fin_tableau_colonnes(): array {
             ['Date pose', 'date_pose', 'date', 12],
         ]],
     ];
+}
+
+/**
+ * Situation de paiement d'un dossier BKE / KGO (plus de réconciliation : le
+ * client paie en caisse le reliquat jusqu'au prix homologué, ou le prix plein).
+ * [libellé, classe de pastille], ou null hors BKE / KGO.
+ */
+function fin_reliquat(array $d): ?array {
+    if (($d['reste_a_payer'] ?? null) === null || ($d['montant_reconcilie'] ?? null) !== null) return null;
+    if ((float)$d['reste_a_payer'] > FIN_TOLERANCE_ECART) {
+        // La pose est bloquée tant qu'un reliquat est impayé : un dossier posé
+        // avec un reste est un ancien dossier payé à l'ancien prix, rien de dû.
+        if (($d['etape'] ?? '') === 'pose') return null;
+        // Rien payé (nouveau dossier, prix plein en caisse) : « à payer ».
+        return [(float)($d['montant_paye'] ?? 0) > 0 ? 'Reliquat dû' : 'À payer', 'reliquat'];
+    }
+    if (($d['montant_caisse'] ?? null) !== null)
+        return [(float)$d['montant_caisse'] + FIN_TOLERANCE_ECART < (float)$d['montant_attendu'] ? 'Reliquat payé' : 'Payé en caisse', 'solde'];
+    return null;
 }
 
 /** Valeur d'une colonne (fin_export_colonnes / fin_tableau_colonnes) pour un dossier. */
