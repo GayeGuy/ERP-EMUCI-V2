@@ -1,8 +1,8 @@
 <?php
 // ============================================================
 //  pages/finance/imports.php — Finance : imports des dossiers
-//  Dépôt des exports (Brique, CGI, X3, Caisse, OptoPlate, annexes de bons
-//  concessionnaire), reconnus à leurs
+//  Dépôt des exports (Brique, CGI, X3, Caisse, point caisse, OptoPlate,
+//  annexes de bons concessionnaire), reconnus à leurs
 //  colonnes, et synchronisation de l'API CIL. Réimporter un fichier met les
 //  lignes à jour sans doublon ; chaque import est suivi d'une consolidation
 //  (fin_consolider) et laisse un bilan dans le journal.
@@ -119,7 +119,7 @@ include __DIR__ . '/../../templates/header.php';
 <div class="fin-cols">
   <div class="fin-card">
     <h3>Déposer un export</h3>
-    <p class="aide">Brique, CGI, X3 (Sage), Caisse, OptoPlate ou annexe de bons d'un concessionnaire, en .xlsx ou .csv : la source est reconnue à ses colonnes.
+    <p class="aide">Brique, CGI, X3 (Sage), Caisse, point caisse (paiements : référence, montant du dossier, timbre), OptoPlate ou annexe de bons d'un concessionnaire, en .xlsx ou .csv : la source est reconnue à ses colonnes.
       Réimporter un fichier met les dossiers à jour sans créer de doublon.</p>
     <label class="fin-drop" id="fin-drop" for="fin-fichier">
       <i class="ph ph-upload-simple" style="font-size:26px;display:block;margin-bottom:6px" aria-hidden="true"></i>

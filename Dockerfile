@@ -20,12 +20,18 @@ RUN apt-get update && apt-get install -y \
 # avec chemins serveur complets, sur n'importe quelle page. Les erreurs
 # restent journalisées (log_errors=On, visibles via `docker logs`/Render
 # Logs) — rien n'est perdu pour le débogage, juste plus montré au visiteur.
+# Envoi de fichiers : sans ces lignes, PHP retombe sur 2M/8M et refuse les
+# exports Finance complets (Brique, CGI : ~160 Mo en CSV). L'import écrit par
+# lots : 256M de mémoire suffisent quelle que soit la taille du fichier.
 RUN echo "variables_order = EGPCS" >> /usr/local/etc/php/php.ini \
     && echo "auto_prepend_file =" >> /usr/local/etc/php/php.ini \
     && echo "display_errors = Off" >> /usr/local/etc/php/php.ini \
     && echo "display_startup_errors = Off" >> /usr/local/etc/php/php.ini \
     && echo "log_errors = On" >> /usr/local/etc/php/php.ini \
-    && echo "error_reporting = E_ALL" >> /usr/local/etc/php/php.ini
+    && echo "error_reporting = E_ALL" >> /usr/local/etc/php/php.ini \
+    && echo "upload_max_filesize = 200M" >> /usr/local/etc/php/php.ini \
+    && echo "post_max_size = 210M" >> /usr/local/etc/php/php.ini \
+    && echo "memory_limit = 256M" >> /usr/local/etc/php/php.ini
 
 # Installer Composer
 COPY --from=composer:latest /usr/bin/composer /usr/bin/composer

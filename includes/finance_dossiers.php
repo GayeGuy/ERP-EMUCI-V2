@@ -13,6 +13,8 @@
 //      (+ la table import_optoplate des opérations, si elle existe)
 //    · annexe concessionnaire     bon de commande (n°, date, prix) → fin_src_bons
 //      (migration_finance_04 ; avant l'ouverture CIL, seule trace du dossier)
+//    · point caisse               paiements (reliquats, prix complet) → fin_src_paiements
+//      (migration_finance_05)
 //
 //  Chaque import met à jour sa table sans doublon (clé naturelle de la
 //  source) ; fin_consolider() reconstruit ensuite fin_dossiers, un dossier
@@ -45,6 +47,7 @@ const FIN_SOURCES = [
     'caisse'    => 'Caisse',
     'optoplate' => 'OptoPlate',
     'bons'      => 'Bons concessionnaire',
+    'paiements' => 'Point caisse',
 ];
 
 // Table et clé de chaque source importée.
@@ -56,6 +59,7 @@ const FIN_CONF = [
     'caisse'    => ['table' => 'fin_src_caisse', 'cle' => 'id_caisse'],
     'optoplate' => ['table' => 'fin_src_pose',   'cle' => 'cle_ligne'],
     'bons'      => ['table' => 'fin_src_bons',   'cle' => 'vin'],
+    'paiements' => ['table' => 'fin_src_paiements', 'cle' => 'reference'],
 ];
 
 // 'bon' : bon de commande du concessionnaire (annexe ou caisse) reçu avant
@@ -133,7 +137,59 @@ const FIN_ANOMALIES = [
 // Anomalies disponibles : celles des bons concessionnaire une fois la
 // migration_finance_04 passée.
 function fin_anomalies(): array {
-    return FIN_ANOMALIES + (fin_bons_pret() ? ['a_ecart_bon' => 'Prix du bon ≠ montant attendu'] : []);
+    return FIN_ANOMALIES + (fin_bons_pret() ? ['a_ecart_bon' => 'Prix du bon ≠ montant attendu'] : [])
+        + (fin_paiements_pret() ? ['a_reliquat' => 'Posé avec un reste à payer'] : []);
+}
+
+// Point caisse (migration_finance_05) installé ?
+function fin_paiements_pret(): bool {
+    static $ok = null;
+    if ($ok === null) {
+        try { $ok = (bool)db_fetch_value("SELECT to_regclass('public.fin_src_paiements') IS NOT NULL AND EXISTS (
+                SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                  AND table_name = 'fin_dossiers' AND column_name = 'a_reliquat')"); }
+        catch (Throwable $e) { $ok = false; }
+    }
+    return $ok;
+}
+
+// ── Prix homologués (TTC) ─────────────────────────────────────
+// Grille par groupe et catégorie, modifiable dans Finance → Tarifs (clés
+// « #GRILLE:<groupe>:<catégorie> » de fin_tarifs) ; sans saisie, valeurs
+// ci-dessous. Groupe ABJ : dossiers CIL d'Abidjan (auto à 23 300 quand
+// l'API facture les plaques 15 045, sinon 22 317). Groupe HOMOL : dossiers
+// CIL de BKE et KGO, et dossiers concessionnaire de tout centre. La grille
+// passe après une formule de services et le tarif d'opération spéciale,
+// avant le tarif par catégorie.
+const FIN_GRILLE_PREFIXE = '#GRILLE:';
+const FIN_GRILLE_GROUPES = ['ABJ' => 'CIL Abidjan (ABJ)', 'HOMOL' => 'CIL BKE, KGO et concessionnaires'];
+const FIN_GRILLE_DEFAUTS = [
+    'ABJ'   => ['MOTO' => 10713, 'AUTO' => 22317, 'AUTO2' => 23300, 'SEMI' => 12630],
+    'HOMOL' => ['MOTO' => 14100, 'AUTO' => 22600, 'SEMI' => 15570],
+];
+// Plaques facturées par l'API pour l'auto ABJ au second prix.
+const FIN_GRILLE_ABJ_PLAQUES_AUTO2 = 15045;
+// Centres sans réconciliation X3 : le dossier est réglé en caisse (reliquat
+// ou prix complet) ; ni « Posé, pas encore réconcilié », ni écart X3.
+const FIN_CENTRES_SANS_RECONCILIATION = ['BKE', 'KGO'];
+// TVA : les montants X3 sont hors taxe, comparés au montant attendu TTC.
+const FIN_TVA = 0.18;
+// Écart toléré (arrondis) entre montant X3 converti en TTC et montant attendu.
+const FIN_TOLERANCE_ECART = 2;
+
+function fin_grille_cle(string $groupe, string $cat): string {
+    return FIN_GRILLE_PREFIXE . $groupe . ':' . $cat;
+}
+
+// Grille saisie (clé => montant) et valeurs par défaut, pour l'écran Tarifs.
+function fin_grille_liste(): array {
+    $saisis = [];
+    foreach (db_fetch_all("SELECT genre, montant_ttc FROM fin_tarifs WHERE genre LIKE ?", [FIN_GRILLE_PREFIXE . '%']) as $t)
+        $saisis[$t['genre']] = (int)$t['montant_ttc'];
+    $r = [];
+    foreach (FIN_GRILLE_DEFAUTS as $g => $prix)
+        foreach ($prix as $c => $m) $r[$g][$c] = ['saisi' => $saisis[fin_grille_cle($g, $c)] ?? null, 'defaut' => $m];
+    return $r;
 }
 
 // Bons concessionnaire (migration_finance_04) installés ?
@@ -385,6 +441,7 @@ function fin_detecter_source(array $cles): ?string {
     if (isset($a['ncil'], $a['statusdossier']))            return 'caisse';
     if (isset($a['statutplaque'], $a['datedinstallation'])) return 'optoplate';
     if (isset($a['ndubon'], $a['numerochassis']))         return 'bons';
+    if (isset($a['reference'], $a['montantdossier']))      return 'paiements';
     return null;
 }
 
@@ -544,6 +601,27 @@ function fin_map_api_cil(array $x): array {
 // laissée vide ; une date au 1er janvier ou plus de 6 mois avant la réception
 // (valeur par défaut probable) est gardée. Toutes sont signalées (clé
 // _alerte) sans rejeter la ligne.
+// Point caisse : une ligne par paiement (référence PAI…). Immatriculation
+// « N/A » ignorée ; le timbre est gardé à part, hors montant du dossier.
+function fin_map_paiements(array $v): array {
+    $ref = fin_maj($v['reference'] ?? null, 40);
+    if (!$ref) return [null, 'Référence du paiement manquante'];
+    $immat = fin_maj($v['immatriculation'] ?? null, 20);
+    $l = [
+        'reference'     => $ref,
+        'chrono'        => fin_maj($v['nchrono'] ?? ($v['chrono'] ?? null), 30),
+        'vin'           => fin_vin($v['vin'] ?? null),
+        'client'        => fin_txt($v['client'] ?? null, 250),
+        'immat'         => in_array($immat, ['N/A', 'NA', '-'], true) ? null : $immat,
+        'montant'       => fin_montant($v['montantdossier'] ?? null),
+        'timbre'        => fin_montant($v['timbre'] ?? null),
+        'date_paiement' => fin_date($v['date'] ?? null),
+    ];
+    if (!$l['vin'] && !$l['chrono']) return [null, 'ni VIN ni N° Chrono'];
+    if ($l['montant'] === null) return [null, 'Montant du dossier manquant'];
+    return [$l, null];
+}
+
 function fin_map_bons(array $v): array {
     $vin = fin_vin($v['numerochassis'] ?? null);
     if (!$vin) return [null, 'N° de châssis manquant'];
@@ -600,14 +678,17 @@ function fin_fusion(array $a, array $b): array {
 
 // Insère ou met à jour par la clé ; une ligne identique n'est pas réécrite.
 // Renvoie le nombre de lignes ajoutées, mises à jour et inchangées.
-function fin_upsert(string $table, string $cle, array $lignes): array {
+// $fusion : les valeurs vides de la ligne n'écrasent pas celles déjà en base
+// (doublon d'une ligne d'un lot précédent du même fichier, cf. fin_fusion).
+function fin_upsert(string $table, string $cle, array $lignes, bool $fusion = false): array {
     $n = ['ajoutees' => 0, 'maj' => 0, 'inchangees' => 0];
     if (!$lignes) return $n;
     $cols = array_keys($lignes[0]);
     $maj  = array_values(array_diff($cols, [$cle]));
-    $set  = implode(', ', array_map(fn($c) => "$c = EXCLUDED.$c", $maj)) . ', maj_le = CURRENT_TIMESTAMP';
+    $set  = implode(', ', array_map(fn($c) => $fusion ? "$c = COALESCE(EXCLUDED.$c, $table.$c)" : "$c = EXCLUDED.$c", $maj))
+          . ', maj_le = CURRENT_TIMESTAMP';
     $diff = '(' . implode(', ', array_map(fn($c) => "$table.$c", $maj)) . ') IS DISTINCT FROM ('
-          . implode(', ', array_map(fn($c) => "EXCLUDED.$c", $maj)) . ')';
+          . implode(', ', array_map(fn($c) => $fusion ? "COALESCE(EXCLUDED.$c, $table.$c)" : "EXCLUDED.$c", $maj)) . ')';
     $ph   = '(' . implode(',', array_fill(0, count($cols), '?')) . ')';
     $par  = max(1, intdiv(20000, count($cols)));
     foreach (array_chunk($lignes, $par) as $lot) {
@@ -641,6 +722,9 @@ function fin_journaliser(string $source, ?string $fichier, array $b, ?int $uid, 
     return (int)db_last_id('fin_imports_id_seq');
 }
 
+// Lignes écrites par requête groupée lors d'un import (mémoire bornée).
+const FIN_IMPORT_LOT = 5000;
+
 // Importe un export déposé (.xlsx ou .csv) : source reconnue à ses colonnes.
 function fin_importer_fichier(string $chemin, string $nom, ?int $uid): array {
     $t0 = microtime(true);
@@ -649,45 +733,66 @@ function fin_importer_fichier(string $chemin, string $nom, ?int $uid): array {
         throw new RuntimeException('Format non pris en charge : déposez un fichier .xlsx ou .csv.');
     @set_time_limit(300);
     $gen = $ext === 'xlsx' ? fin_xlsx_lignes($chemin) : fin_csv_lignes($chemin);
-    $entetes = null; $source = null; $num = 0; $lignes = []; $rejets = []; $nb_rej = 0; $nb = 0; $alertes = [];
-    foreach ($gen as $brut) {
-        $num++;
-        $remplies = array_filter($brut, fn($c) => $c !== null && trim((string)$c) !== '');
-        if ($entetes === null) {
-            if (count($remplies) < 3) continue;          // titre au-dessus de l'en-tête
-            $entetes = [];
-            foreach ($brut as $i => $c) {
-                $k = fin_norm_entete((string)$c);
-                if ($k !== '' && !isset($entetes[$k])) $entetes[$k] = $i;
-            }
-            $source = fin_detecter_source(array_keys($entetes));
-            if ($source === 'bons' && !fin_bons_pret())
-                throw new RuntimeException('Annexe de bons concessionnaire reconnue, mais la migration sql/migration_finance_04_bons_concessionnaire.sql n\'est pas passée.');
-            if (!$source) throw new RuntimeException('Fichier non reconnu : ses colonnes ne correspondent à aucun export connu (Brique, CGI, X3, Caisse, OptoPlate, annexe de bons concessionnaire).');
-            continue;
-        }
-        if (!$remplies) continue;
-        $nb++;
-        $v = [];
-        foreach ($entetes as $k => $i) $v[$k] = $brut[$i] ?? null;
-        [$l, $err] = ('fin_map_' . $source)($v);
-        if ($err) {
-            $nb_rej++;
-            if (count($rejets) < 20) $rejets[] = "Ligne $num : $err";
-            continue;
-        }
-        if (isset($l['_alerte'])) {
-            if (count($alertes) < 20) $alertes[] = "Ligne $num ({$l['vin']}) : {$l['_alerte']}";
-            unset($l['_alerte']);
-        }
-        $cle = (string)$l[FIN_CONF[$source]['cle']];
-        $lignes[$cle] = isset($lignes[$cle]) ? fin_fusion($lignes[$cle], $l) : $l;
-    }
-    if ($entetes === null) throw new RuntimeException('Fichier vide ou sans ligne d\'en-tête.');
-
+    // Écriture par lots de FIN_IMPORT_LOT lignes : la mémoire ne dépend plus de
+    // la taille du fichier (exports Brique ou CGI complets : 500 000 lignes).
+    // Un doublon dans le lot en cours est fusionné en mémoire ; celui d'une
+    // ligne déjà écrite est mis de côté et fusionné en base à la fin.
+    $entetes = null; $source = null; $num = 0; $rejets = []; $nb_rej = 0; $nb = 0; $alertes = [];
+    $lot = []; $vus = []; $tardifs = []; $n = ['ajoutees' => 0, 'maj' => 0, 'inchangees' => 0];
+    $ecrire = function () use (&$lot, &$n, &$source) {
+        if (!$lot) return;
+        foreach (fin_upsert(FIN_CONF[$source]['table'], FIN_CONF[$source]['cle'], array_values($lot)) as $k => $v) $n[$k] += $v;
+        $lot = [];
+    };
     db_begin();
     try {
-        $n = fin_upsert(FIN_CONF[$source]['table'], FIN_CONF[$source]['cle'], array_values($lignes));
+        foreach ($gen as $brut) {
+            $num++;
+            $remplies = array_filter($brut, fn($c) => $c !== null && trim((string)$c) !== '');
+            if ($entetes === null) {
+                if (count($remplies) < 3) continue;          // titre au-dessus de l'en-tête
+                $entetes = [];
+                foreach ($brut as $i => $c) {
+                    $k = fin_norm_entete((string)$c);
+                    if ($k !== '' && !isset($entetes[$k])) $entetes[$k] = $i;
+                }
+                $source = fin_detecter_source(array_keys($entetes));
+                if ($source === 'bons' && !fin_bons_pret())
+                    throw new RuntimeException('Annexe de bons concessionnaire reconnue, mais la migration sql/migration_finance_04_bons_concessionnaire.sql n\'est pas passée.');
+                if ($source === 'paiements' && !fin_paiements_pret())
+                    throw new RuntimeException('Point caisse reconnu, mais la migration sql/migration_finance_05_point_caisse.sql n\'est pas passée.');
+                if (!$source) throw new RuntimeException('Fichier non reconnu : ses colonnes ne correspondent à aucun export connu (Brique, CGI, X3, Caisse, point caisse, OptoPlate, annexe de bons concessionnaire).');
+                continue;
+            }
+            if (!$remplies) continue;
+            $nb++;
+            $v = [];
+            foreach ($entetes as $k => $i) $v[$k] = $brut[$i] ?? null;
+            [$l, $err] = ('fin_map_' . $source)($v);
+            if ($err) {
+                $nb_rej++;
+                if (count($rejets) < 20) $rejets[] = "Ligne $num : $err";
+                continue;
+            }
+            if (isset($l['_alerte'])) {
+                if (count($alertes) < 20) $alertes[] = "Ligne $num ({$l['vin']}) : {$l['_alerte']}";
+                unset($l['_alerte']);
+            }
+            $cle = (string)$l[FIN_CONF[$source]['cle']];
+            if (isset($lot[$cle]))          $lot[$cle] = fin_fusion($lot[$cle], $l);
+            elseif (isset($vus[$cle]))      $tardifs[$cle] = isset($tardifs[$cle]) ? fin_fusion($tardifs[$cle], $l) : $l;
+            else {
+                $vus[$cle] = true;
+                $lot[$cle] = $l;
+                if (count($lot) >= FIN_IMPORT_LOT) $ecrire();
+            }
+        }
+        if ($entetes === null) throw new RuntimeException('Fichier vide ou sans ligne d\'en-tête.');
+        $ecrire();
+        // Doublons de lignes déjà écrites : fusionnés (les champs vides ne
+        // remplacent rien), comptés comme doublons.
+        foreach (array_chunk(array_values($tardifs), FIN_IMPORT_LOT) as $t)
+            fin_upsert(FIN_CONF[$source]['table'], FIN_CONF[$source]['cle'], $t, true);
         if ($source === 'x3') {
             db_query("UPDATE fin_src_x3 SET reconcilie_le = CURRENT_DATE
                       WHERE reconcilie_le IS NULL AND (code_rec IS NOT NULL OR COALESCE(montant_reconcilie, 0) > 0)");
@@ -696,7 +801,7 @@ function fin_importer_fichier(string $chemin, string $nom, ?int $uid): array {
             'source'   => $source,
             'libelle'  => FIN_SOURCES[$source],
             'lignes'   => $nb,
-            'doublons' => $nb - $nb_rej - count($lignes),
+            'doublons' => $nb - $nb_rej - count($vus),
             'rejetees' => $nb_rej,
             'rejets'   => $rejets,
             'alertes'  => $alertes,
@@ -861,6 +966,13 @@ function fin_consolider(): array {
         db_query($bons ? "CREATE TEMP TABLE fin_t_bon ON COMMIT DROP AS SELECT vin AS cle, * FROM fin_src_bons"
             : "CREATE TEMP TABLE fin_t_bon (cle varchar(40), n_bon varchar(60), date_bon date, montant numeric(14,2),
                 concessionnaire varchar(120), genre varchar(60), date_reception date) ON COMMIT DROP");
+        // Point caisse : paiements additionnés par dossier (vide sans la migration 05).
+        $pai = fin_paiements_pret();
+        db_query($pai ? "CREATE TEMP TABLE fin_t_pai ON COMMIT DROP AS
+            SELECT cle, SUM(montant) AS montant, MAX(date_paiement) AS date_paiement, MAX(client) AS client, MAX(chrono) AS chrono
+            FROM (SELECT " . $cle('s', true, false) . " AS cle, s.* FROM fin_src_paiements s) x
+            WHERE cle IS NOT NULL AND cle <> '#' GROUP BY cle"
+            : "CREATE TEMP TABLE fin_t_pai (cle varchar(40), montant numeric(14,2), date_paiement date, client varchar(250), chrono varchar(30)) ON COMMIT DROP");
         db_query("CREATE TEMP TABLE fin_t_pos ON COMMIT DROP AS
             SELECT cle, MIN(date_installation) AS date_installation,
                    MAX(num_consommable) FILTER (WHERE position IN ('front', 'avant')) AS avant,
@@ -898,6 +1010,7 @@ function fin_consolider(): array {
         $date_immat = fin_date_immat_pret();
         if ($date_immat) $cols[] = 'date_immatriculation';
         if ($bons) array_push($cols, 'date_bon', 'montant_bon', 'a_ecart_bon');
+        if ($pai) array_push($cols, 'montant_caisse', 'date_paiement_caisse', 'montant_paye', 'reste_a_payer', 'a_reliquat');
         // Formules : services fixes additionnés par catégorie (prix manquant pour
         // un service = montant inconnu) ; un service variable (reliquat) accepte
         // le complément réconcilié au-delà. Une formule par site l'emporte sur une
@@ -954,12 +1067,34 @@ function fin_consolider(): array {
         }
         // Montant réconcilié comparable au montant attendu ; au-delà, complément
         // accepté si la formule a un service variable.
-        $comparable = "z.est_reconcilie AND COALESCE(z.montant_reconcilie, 0) > 0 AND z.montant_attendu IS NOT NULL";
-        $complement = "(z.variable AND z.montant_reconcilie > z.montant_attendu)";
+        // Montants X3 hors taxe : comparés en TTC (TTC de X3, sinon HT × 1,18,
+        // sinon montant réconcilié), à l'arrondi près. Pas de comparaison pour
+        // les centres sans réconciliation (BKE, KGO : réglés en caisse).
+        $comparable = "z.est_reconcilie AND COALESCE(z.x3_ttc, 0) > 0 AND z.montant_attendu IS NOT NULL AND NOT z.sans_rec";
+        $complement = "(z.variable AND z.x3_ttc > z.montant_attendu)";
+        $hors_tol   = "abs(z.x3_ttc - z.montant_attendu) > " . (int)FIN_TOLERANCE_ECART;
+        $sans_rec_sql = implode(', ', array_map(fn($c) => get_db()->quote($c), FIN_CENTRES_SANS_RECONCILIATION));
+        // Prix homologué : grille (saisie, sinon valeur par défaut) en table
+        // temporaire ; clé du dossier : groupe ABJ (CIL d'Abidjan) ou HOMOL
+        // (CIL BKE/KGO et concessionnaires), puis catégorie.
+        db_query("CREATE TEMP TABLE fin_t_grille ON COMMIT DROP AS
+            SELECT d.cle, COALESCE(t.montant_ttc, d.montant) AS montant
+            FROM (VALUES " . implode(', ', array_merge(...array_map(fn($g) => array_map(
+                fn($c) => '(' . get_db()->quote(fin_grille_cle($g, $c)) . ', ' . (int)FIN_GRILLE_DEFAUTS[$g][$c] . ')',
+                array_keys(FIN_GRILLE_DEFAUTS[$g])), array_keys(FIN_GRILLE_DEFAUTS)))) . ") d (cle, montant)
+            LEFT JOIN fin_tarifs t ON t.genre = d.cle");
+        $cat_g = fin_categorie_sql('b.genre');
+        $cle_g = "CASE WHEN b.concession OR (COALESCE(b.canal, 'CIL') = 'CIL' AND b.centre_chrono IN ($sans_rec_sql))
+                            THEN " . get_db()->quote(FIN_GRILLE_PREFIXE . 'HOMOL:') . " || $cat_g
+                       WHEN COALESCE(b.canal, 'CIL') = 'CIL' AND b.centre_chrono = 'ABJ'
+                            THEN " . get_db()->quote(FIN_GRILLE_PREFIXE . 'ABJ:') . " || $cat_g
+                                 || CASE WHEN b.mt_plaques = " . (int)FIN_GRILLE_ABJ_PLAQUES_AUTO2 . " THEN '2' ELSE '' END END";
         // Opération spéciale (Abobo) : repérée dans le CGI par le site d'enrôlement
-        // ou le concessionnaire, ou dossier Primo sans N° CIL ni source requête.
+        // ou le concessionnaire, ou dossier Primo sans N° CIL (ni dans le CGI, ni
+        // dans CIL ou Brique : les anciennes lignes CGI n'en portent pas) ni source requête.
         $speciale = "COALESCE(g.site_enrolement ILIKE 'ABOBO PREFECTURE POLICE%' OR g.concessionnaire ILIKE 'OPERATION ABOBO%'
-                      OR (g.cle IS NOT NULL AND g.type_dossier = 'Primo' AND g.chrono IS NULL AND COALESCE(g.source, '') = ''), false)";
+                      OR (g.cle IS NOT NULL AND g.type_dossier = 'Primo' AND g.chrono IS NULL AND COALESCE(g.source, '') = ''
+                          AND a.cle IS NULL AND r.chrono IS NULL), false)";   // chrono CIL connu ailleurs : pas une opération spéciale
         $tarif_speciale_defaut = fin_tarif_speciale_defaut_sql(fin_categorie_sql('b.genre'));
         db_query("CREATE TEMP TABLE fin_t_new (LIKE fin_dossiers INCLUDING DEFAULTS) ON COMMIT DROP");
         db_query("INSERT INTO fin_t_new (" . implode(', ', $cols) . ")
@@ -968,7 +1103,7 @@ function fin_consolider(): array {
                 z.date_reception, z.statut_brique, z.motif_rejet, z.date_enrolement, z.etat_cgi,
                 z.code_rec, z.n_facture, z.montant_reconcilie, z.montant_ht, z.montant_ttc, z.date_reconciliation, z.caisse_statut, z.n_bon,
                 z.date_installation, z.date_pose, z.plaque_avant, z.plaque_arriere, z.source_pose, z.montant_attendu,
-                CASE WHEN $comparable THEN CASE WHEN $complement THEN 0 ELSE z.montant_reconcilie - z.montant_attendu END END,
+                CASE WHEN $comparable THEN CASE WHEN $complement OR NOT $hors_tol THEN 0 ELSE z.x3_ttc - z.montant_attendu END END,
                 z.est_ouvert, z.est_recu, z.est_reconcilie, z.est_pose, z.bon AND NOT z.est_reconcilie,
                 -- Bon de commande reçu en caisse avant l'ouverture du dossier (pas de
                 -- chrono, inconnu de CIL, de la réception et de la pose) : étape à part,
@@ -979,18 +1114,22 @@ function fin_consolider(): array {
                      WHEN z.est_reconcilie THEN 'reconcilie' WHEN z.est_ouvert AND NOT z.est_recu THEN 'ouvert' ELSE 'recu' END,
                 z.est_ouvert AND NOT z.est_recu AND NOT z.est_pose
                     AND COALESCE(z.date_paiement, z.date_ouverture) < CURRENT_DATE - $delai,
-                z.est_pose AND NOT z.est_reconcilie AND NOT z.bon,
-                $comparable AND z.montant_reconcilie <> z.montant_attendu AND NOT $complement,
+                z.est_pose AND NOT z.est_reconcilie AND NOT z.bon AND NOT z.sans_rec,
+                $comparable AND $hors_tol AND NOT $complement,
                 COALESCE(z.canal, '') = 'CIL' AND z.est_recu AND NOT z.est_ouvert,
                 COALESCE(z.statut_brique ILIKE '%rejet%' OR z.statut_brique ILIKE '%chou%', false),
                 z.est_pose AND NOT z.est_recu,
                 COALESCE(z.date_reception::date, z.date_paiement, z.date_pose, z.date_ouverture, z.date_caisse::date,
                          z.date_reception_bon, z.date_bon),     -- bon : sa réception, saisie plus sûre que sa date
                 CURRENT_TIMESTAMP" . ($services ? ",
-                z.site, z.site_ids, z.formule_id, CASE WHEN $comparable AND $complement THEN z.montant_reconcilie - z.montant_attendu END,
+                z.site, z.site_ids, z.formule_id, CASE WHEN $comparable AND $complement THEN z.x3_ttc - z.montant_attendu END,
                 z.formule_attente" : '') . ($date_immat ? ", z.date_immatriculation" : '') . ($bons ? ",
                 z.date_bon, z.montant_bon,
-                z.montant_bon IS NOT NULL AND COALESCE(z.montant_attendu, 0) > 0 AND z.montant_bon <> z.montant_attendu" : '') . "
+                z.montant_bon IS NOT NULL AND COALESCE(z.montant_attendu, 0) > 0 AND z.montant_bon <> z.montant_attendu" : '') . ($pai ? ",
+                z.montant_caisse, z.date_paiement_caisse, z.montant_paye,
+                CASE WHEN z.sans_rec AND z.montant_attendu IS NOT NULL THEN GREATEST(z.montant_attendu - COALESCE(z.montant_paye, 0), 0) END,
+                z.est_pose AND z.sans_rec AND z.montant_attendu IS NOT NULL
+                    AND COALESCE(z.montant_paye, 0) < z.montant_attendu - " . (int)FIN_TOLERANCE_ECART : '') . "
             FROM (
                 -- Dossier rattaché à plusieurs sites (pas encore posé) dont la
                 -- formule retenue est une formule par site : il attend la pose,
@@ -1001,11 +1140,14 @@ function fin_consolider(): array {
                        CASE WHEN fa.attente THEN NULL
                             WHEN fo.id IS NOT NULL THEN fo.montant
                             WHEN b.canal = 'SPECIALE' THEN COALESCE(ts.montant_ttc, $tarif_speciale_defaut, t.montant_ttc)
-                            ELSE COALESCE(t.montant_ttc, b.montant_dossier) END AS montant_attendu
+                            ELSE COALESCE((SELECT gr.montant FROM fin_t_grille gr WHERE gr.cle = $cle_g), t.montant_ttc, b.montant_dossier) END AS montant_attendu,
+                       COALESCE(b.centre_chrono IN ($sans_rec_sql), false) AS sans_rec,
+                       CASE WHEN COALESCE(b.montant_dossier, 0) > 0 OR b.montant_caisse IS NOT NULL
+                            THEN COALESCE(b.montant_dossier, 0) + COALESCE(b.montant_caisse, 0) END AS montant_paye
                 FROM (
                     SELECT k.cle,
                         COALESCE(a.vin, r.vin, g.vin, x.vin, c.vin, CASE WHEN k.cle NOT LIKE '#%' THEN k.cle END) AS vin,
-                        COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono) AS chrono,
+                        COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono, pa.chrono) AS chrono,
                         COALESCE(g.nsiiv, r.nsiiv, x.nsiiv, p.nsiiv) AS nsiiv,
                         COALESCE(g.immat, r.immat, p.immat) AS immat,
                         -- Canal : export CGI (source principale), sinon Brique pour un
@@ -1027,12 +1169,12 @@ function fin_consolider(): array {
                         COALESCE(a.genre, g.genre, r.genre, c.genre,
                                  CASE x.genre WHEN 'MOTO' THEN 'MOTOCYCLETTE' ELSE x.genre END, bo.genre) AS genre,
                         COALESCE(g.site_enrolement,
-                                 substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono) FROM '^[A-Z]{2,3}')) AS centre,
+                                 substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono, pa.chrono) FROM '^[A-Z]{2,3}')) AS centre,
                         -- Site : celui de la pose (OptoPlate) s'il est connu, sinon celui de
                         -- l'enrôlement (préfixe du chrono : BKE, ABJ… ; sinon site CGI).
-                        COALESCE(p.site_pose, substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono) FROM '^[A-Z]{2,3}'),
+                        COALESCE(p.site_pose, substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono, pa.chrono) FROM '^[A-Z]{2,3}'),
                                  g.site_enrolement) AS site,
-                        COALESCE(a.client, g.client, x.client, c.concessionnaire, bo.concessionnaire) AS client,
+                        COALESCE(a.client, g.client, x.client, c.concessionnaire, bo.concessionnaire, pa.client) AS client,
                         a.type_client,
                         a.date_ouverture, a.date_paiement, a.mode_paiement, a.numero_recu, a.pdf_recu, a.mt_plaques, a.mt_secupose,
                         CASE WHEN a.cle IS NOT NULL THEN COALESCE(a.mt_plaques, 0) + COALESCE(a.mt_secupose, 0) END AS montant_dossier,
@@ -1045,6 +1187,11 @@ function fin_consolider(): array {
                         c.statut AS caisse_statut, COALESCE(bo.n_bon, c.n_bon) AS n_bon, c.date_creation AS date_caisse,
                         bo.date_bon, bo.montant AS montant_bon, bo.date_reception AS date_reception_bon,   -- annexe concessionnaire
                         (bo.cle IS NOT NULL) AS bon_annexe,
+                        COALESCE(NULLIF(x.montant_ttc, 0), round(x.montant_ht * " . (1 + FIN_TVA) . "), x.montant_reconcilie) AS x3_ttc,
+                        substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono, pa.chrono) FROM '^[A-Z]{3}') AS centre_chrono,
+                        (COALESCE(a.type_client, '') = 'CONCESSIONNAIRE' OR bo.cle IS NOT NULL
+                            OR COALESCE(c.concessionnaire, '') <> '') AS concession,
+                        pa.montant AS montant_caisse, pa.date_paiement AS date_paiement_caisse,
                         p.date_installation,                              -- OptoPlate
                         COALESCE(x.date_pose, p.date_installation::date) AS date_pose,   -- X3, sinon OptoPlate
                         COALESCE(p.avant, x.serie1) AS plaque_avant,
@@ -1063,7 +1210,7 @@ function fin_consolider(): array {
                          OR COALESCE(c.statut, '') = 'FACTURE_BON') AS bon
                     FROM (SELECT cle FROM fin_t_cil UNION SELECT cle FROM fin_t_bri UNION SELECT cle FROM fin_t_cgi
                           UNION SELECT cle FROM fin_t_x3 UNION SELECT cle FROM fin_t_cai UNION SELECT cle FROM fin_t_pos
-                          UNION SELECT cle FROM fin_t_bon) k
+                          UNION SELECT cle FROM fin_t_bon UNION SELECT cle FROM fin_t_pai) k
                     LEFT JOIN fin_t_cil a ON a.cle = k.cle
                     LEFT JOIN fin_t_bri r ON r.cle = k.cle
                     LEFT JOIN fin_t_cgi g ON g.cle = k.cle
@@ -1071,6 +1218,7 @@ function fin_consolider(): array {
                     LEFT JOIN fin_t_cai c ON c.cle = k.cle
                     LEFT JOIN fin_t_pos p ON p.cle = k.cle
                     LEFT JOIN fin_t_bon bo ON bo.cle = k.cle
+                    LEFT JOIN fin_t_pai pa ON pa.cle = k.cle
                 ) b
                 LEFT JOIN fin_tarifs t ON t.genre = " . fin_categorie_sql('b.genre') . "
                 LEFT JOIN fin_tarifs ts ON b.canal = 'SPECIALE' AND ts.genre = " . get_db()->quote(FIN_TARIF_SPECIALE_PREFIXE) . " || " . fin_categorie_sql('b.genre') . "
@@ -1162,7 +1310,7 @@ function fin_kpis(string $where, array $p): array {
             COALESCE(SUM(mt_secupose), 0) AS mt_secupose,
             COALESCE(SUM(montant_attendu), 0) AS mt_attendu,
             COALESCE(SUM(montant_reconcilie) FILTER (WHERE est_reconcilie), 0) AS mt_reconcilie,
-            COALESCE(SUM(montant_attendu) FILTER (WHERE est_pose AND NOT est_reconcilie AND NOT paye_par_bon), 0) AS mt_a_reconcilier,
+            COALESCE(SUM(montant_attendu) FILTER (WHERE a_pose_non_reconcilie AND NOT paye_par_bon), 0) AS mt_a_reconcilier,
             COALESCE(SUM(ecart) FILTER (WHERE a_ecart), 0) AS mt_ecart,
             $anom,
             ROUND(AVG(date_reception::date - date_paiement) FILTER (WHERE date_reception IS NOT NULL AND date_paiement IS NOT NULL), 1) AS d_transmission,
@@ -1188,6 +1336,7 @@ function fin_couverture(): array {
     ];
     // Date de réception : la date du bon, saisie à la main, peut être fausse.
     if (fin_bons_pret()) $defs['bons'] = ['fin_src_bons', 'date_reception'];
+    if (fin_paiements_pret()) $defs['paiements'] = ['fin_src_paiements', 'date_paiement'];
     foreach ($defs as $src => [$t, $c]) {
         $l = db_fetch_one("SELECT COUNT(*) AS n, MIN($c)::date AS du, MAX($c)::date AS au FROM $t");
         $l['dernier'] = db_fetch_value("SELECT MAX(cree_le) FROM fin_imports WHERE source = ?", [$src]);
@@ -1223,6 +1372,8 @@ function fin_dossier_detail(string $cle): ?array {
         'optoplate' => db_fetch_all("SELECT * FROM fin_src_pose WHERE vin = ? OR nsiiv = ? ORDER BY date_installation", [$vin, $ns]),
     ];
     if (fin_bons_pret()) $d['sources']['bons'] = db_fetch_all("SELECT * FROM fin_src_bons WHERE vin = ?", [$vin]);
+    if (fin_paiements_pret()) $d['sources']['paiements'] = db_fetch_all(
+        "SELECT * FROM fin_src_paiements WHERE vin = ? OR chrono = ? ORDER BY date_paiement DESC", [$vin, $ch]);
     return $d;
 }
 
@@ -1507,6 +1658,12 @@ function fin_export_colonnes(): array {
             ['Plaque avant', 'plaque_avant', 'txt', 13],
             ['Plaque arrière', 'plaque_arriere', 'txt', 13],
             ['Date pose', 'date_pose', 'date', 12],
+        ]],
+        ['Paiement', [
+            ['Payé en caisse', fn($d) => $d['montant_caisse'] ?? null, 'num', 12],
+            ['Date paiement caisse', fn($d) => $d['date_paiement_caisse'] ?? null, 'date', 12],
+            ['Montant payé', fn($d) => $d['montant_paye'] ?? null, 'num', 12],
+            ['Reste à payer', fn($d) => $d['reste_a_payer'] ?? null, 'num', 12],
         ]],
         ['Contrôle', [
             ['Montant attendu', 'montant_attendu', 'num', 12],

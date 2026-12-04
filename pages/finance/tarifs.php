@@ -3,8 +3,9 @@
 //  pages/finance/tarifs.php — Finance : tarifs des dossiers
 //  Montant attendu (TTC) par catégorie de véhicule (Moto, Auto, Semi-remorque). Sans tarif, le montant
 //  attendu d'un dossier CIL est celui de l'API (plaques + sécurisation pose).
-//  Le montant réconcilié dans X3 est comparé au montant attendu : tout écart
-//  est signalé dans le suivi des dossiers.
+//  Prix homologués (grille ABJ / BKE, KGO et concessionnaires) avant le tarif
+//  par catégorie. Le montant X3 (hors taxe) est converti en TTC et comparé au
+//  montant attendu : tout écart est signalé dans le suivi des dossiers.
 // ============================================================
 require_once __DIR__ . '/../../includes/db.php';
 require_once __DIR__ . '/../../includes/session.php';
@@ -51,10 +52,19 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         foreach ($tarifs as $t) {
             $g = (string)($t['genre'] ?? '');
-            if (!isset(FIN_CATEGORIES[$g])) continue;
-            $sp = ($t['champ'] ?? '') === 'speciale';
-            $genre = $sp ? fin_tarif_speciale_cle($g) : $g;
-            $lib = FIN_CATEGORIES[$g] . ($sp ? ' (opération spéciale)' : '');
+            $champ = (string)($t['champ'] ?? '');
+            if (str_starts_with($champ, 'grille_')) {
+                // Prix homologué : groupe (ABJ, HOMOL) × catégorie (dont AUTO2 pour ABJ).
+                $grp = substr($champ, 7);
+                if (!isset(FIN_GRILLE_DEFAUTS[$grp][$g])) continue;
+                $genre = fin_grille_cle($grp, $g);
+                $lib = 'Prix homologué ' . FIN_GRILLE_GROUPES[$grp] . ' — ' . ($g === 'AUTO2' ? 'Auto (plaques ' . FIN_GRILLE_ABJ_PLAQUES_AUTO2 . ')' : FIN_CATEGORIES[$g]);
+            } else {
+                if (!isset(FIN_CATEGORIES[$g])) continue;
+                $sp = $champ === 'speciale';
+                $genre = $sp ? fin_tarif_speciale_cle($g) : $g;
+                $lib = FIN_CATEGORIES[$g] . ($sp ? ' (opération spéciale)' : '');
+            }
             $brut = trim((string)($t['montant'] ?? ''));
             if ($brut === '') {
                 if (db_query("DELETE FROM fin_tarifs WHERE genre = ?", [$genre])->rowCount()) $changes[] = "$lib : tarif retiré";
@@ -81,6 +91,7 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $lignes = $pret ? fin_tarifs_observes() : [];
+$grille = $pret ? fin_grille_liste() : [];
 $avec_services = $pret && fin_services_pret();
 $services = $avec_services ? fin_services_liste() : [];
 $formules = $avec_services ? fin_formules_liste() : [];
@@ -128,6 +139,38 @@ tr.fin-sans-site td:first-child strong{color:#b45309}
 <?php if (!$pret): ?>
   <div class="alert alert-warning">Le module de suivi des dossiers n'est pas encore installé sur cette base (migration finance 01).</div>
 <?php else: ?>
+<div class="fin-card" style="margin-bottom:16px">
+  <div class="fin-entete"><h3>Prix homologués (TTC)</h3></div>
+  <p class="aide">Montant attendu des dossiers CIL d'Abidjan d'une part, des dossiers CIL de BKE et KGO et des dossiers concessionnaire
+    (tout centre) d'autre part. Vide : valeur par défaut affichée en grisé. Une formule de services ou le tarif d'opération spéciale
+    l'emporte ; les autres dossiers suivent le tarif par catégorie ci-dessous.
+    Les montants X3 sont hors taxe : ils sont convertis en TTC (TVA <?= (int)round(FIN_TVA * 100) ?> %) avant la comparaison, à <?= (int)FIN_TOLERANCE_ECART ?> F près.
+    À <?= h(implode(' et ', FIN_CENTRES_SANS_RECONCILIATION)) ?>, il n'y a plus de réconciliation : le dossier est réglé en caisse (reliquat
+    pour un dossier payé à CIL, prix complet sinon) ; le point caisse importé donne le montant payé et le reste à payer.</p>
+  <div class="table-wrap">
+  <table class="fin-table">
+    <thead><tr><th>Catégorie</th><?php foreach (FIN_GRILLE_GROUPES as $lib_g): ?><th><?= h($lib_g) ?></th><?php endforeach; ?></tr></thead>
+    <tbody>
+    <?php foreach (['MOTO' => 'Moto', 'AUTO' => 'Auto', 'AUTO2' => 'Auto (plaques API ' . number_format(FIN_GRILLE_ABJ_PLAQUES_AUTO2, 0, ',', ' ') . ')', 'SEMI' => 'Semi-remorque'] as $cat => $lib_c): ?>
+      <tr>
+        <td><strong><?= h($lib_c) ?></strong></td>
+        <?php foreach (FIN_GRILLE_GROUPES as $grp => $lib_g): $v = $grille[$grp][$cat] ?? null; ?>
+        <td><?php if ($v): ?><input type="text" inputmode="numeric" class="fin-tarif" data-champ="grille_<?= h($grp) ?>" data-genre="<?= h($cat) ?>"
+                   data-init="<?= $v['saisi'] ?? '' ?>" value="<?= $v['saisi'] ?? '' ?>" placeholder="<?= (int)$v['defaut'] ?>"
+                   aria-label="Prix homologué <?= h($lib_g) ?>, <?= h($lib_c) ?>" <?= $peut_modifier ? '' : 'disabled' ?>>
+          <?php else: ?><span class="fin-note">—</span><?php endif; ?></td>
+        <?php endforeach; ?>
+      </tr>
+    <?php endforeach; ?>
+    </tbody>
+  </table>
+  </div>
+  <?php if ($peut_modifier): ?>
+  <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px">
+    <button type="button" class="btn btn-primary fin-enregistrer">Enregistrer les prix</button>
+  </div>
+  <?php endif; ?>
+</div>
 <div class="fin-card">
   <p class="aide">Montant attendu (TTC) par catégorie de véhicule, pour les dossiers sans formule de services (voir plus bas). Le montant réconcilié dans X3 lui est comparé, et tout écart est signalé
     dans le suivi des dossiers. Sans tarif, le montant attendu d'un dossier CIL est celui de l'API (plaques + sécurisation pose) ;
@@ -167,7 +210,7 @@ tr.fin-sans-site td:first-child strong{color:#b45309}
   </div>
   <?php if ($peut_modifier && $lignes): ?>
   <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px">
-    <button type="button" class="btn btn-primary" id="fin-enregistrer">Enregistrer les tarifs</button>
+    <button type="button" class="btn btn-primary fin-enregistrer">Enregistrer les tarifs</button>
   </div>
   <?php endif; ?>
 </div>
@@ -447,8 +490,8 @@ document.querySelectorAll('.fin-tarif').forEach(i => i.addEventListener('input',
 document.querySelectorAll('.fin-utiliser').forEach(b => b.addEventListener('click', () => {
   const i = b.closest('tr').querySelector('.fin-tarif:not([data-champ])'); i.value = b.dataset.v; i.dispatchEvent(new Event('input'));
 }));
-const btn = document.getElementById('fin-enregistrer');
-if (btn) btn.addEventListener('click', async () => {
+document.querySelectorAll('.fin-enregistrer').forEach(btn => btn.addEventListener('click', async () => {
+  const libelle = btn.textContent;
   const tarifs = [...document.querySelectorAll('.fin-tarif')].filter(i => i.value.trim() !== i.dataset.init)
     .map(i => ({genre: i.dataset.genre, champ: i.dataset.champ || 'normal', montant: i.value.replace(/\s/g, '')}));
   if (!tarifs.length) { toast('Aucun changement.', 'info'); return; }
@@ -459,8 +502,8 @@ if (btn) btn.addEventListener('click', async () => {
     toast(r.message, r.success ? 'success' : 'danger');
     if (r.success) setTimeout(() => location.reload(), 900);
   } catch (e) { toast(e.message, 'danger'); }
-  btn.disabled = false; btn.textContent = 'Enregistrer les tarifs';
-});
+  btn.disabled = false; btn.textContent = libelle;
+}));
 </script>
 <?php endif; ?>
 

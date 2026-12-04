@@ -527,6 +527,8 @@ function finRendre(d) {
         + (s.variable ? (d.montant_variable !== null ? finNb(d.montant_variable) : 'variable') : (s.montant_ttc !== null ? finNb(s.montant_ttc) : 'prix manquant'))).join(' · ')}</div>`) : '')
     +kv('Réconcilié (X3)', finNb(d.montant_reconcilie)) + kv('Écart', ecart)
     + kv('HT / TTC (X3)', finNb(d.montant_ht) + ' / ' + finNb(d.montant_ttc)) + kv('N° facture', finEsc(d.n_facture)) + kv('Caisse', finEsc(d.caisse_statut))
+    + (d.montant_caisse != null || d.reste_a_payer != null ? kv('Payé en caisse', d.montant_caisse != null ? finNb(d.montant_caisse) + (d.date_paiement_caisse ? `<div class="fin-sub">dernier paiement le ${finDate(d.date_paiement_caisse)}</div>` : '') : '—')
+        + kv('Montant payé', finNb(d.montant_paye) + '<div class="fin-sub">API CIL + caisse</div>') + kv('Reste à payer', finNb(d.reste_a_payer)) : '')
     + kv('Bon de commande', d.n_bon ? finEsc(d.n_bon) + `<div class="fin-sub">${[d.date_bon && 'du ' + finDate(d.date_bon), d.montant_bon != null && finNb(d.montant_bon) + ' FCFA'].filter(Boolean).join(' · ')}</div>` : '—')
     + '</div>';
   // Seuls les dossiers CIL existent dans l'API (DGTTC et FDS portent un N° CIL sans y figurer).
