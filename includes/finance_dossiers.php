@@ -1379,7 +1379,10 @@ function fin_filtres_sql(array $f): array {
     if (!empty($f['canal']) && isset(FIN_CANAUX[$f['canal']])) { $w[] = 'canal = ?'; $p[] = $f['canal']; }
     if (!empty($f['type'])) { $w[] = 'type_dossier = ?'; $p[] = $f['type']; }
     if (!empty($f['genre']) && isset(FIN_CATEGORIES[$f['genre']])) { $w[] = fin_categorie_sql('genre') . ' = ?'; $p[] = $f['genre']; }
-    if (!empty($f['etape']) && isset(FIN_ETAPES[$f['etape']])) { $w[] = 'etape = ?'; $p[] = $f['etape']; }
+    // « Réconcilié » : tous les dossiers réconciliés dans X3, posés ou non (un
+    // dossier posé est à l'étape « Posé », le filtre strict n'en montrait aucun).
+    if (($f['etape'] ?? '') === 'reconcilie') $w[] = 'est_reconcilie';
+    elseif (!empty($f['etape']) && isset(FIN_ETAPES[$f['etape']])) { $w[] = 'etape = ?'; $p[] = $f['etape']; }
     if (!empty($f['anomalie'])) {
         if (isset(fin_anomalies()[$f['anomalie']])) $w[] = $f['anomalie'];
         elseif ($f['anomalie'] === 'bon')        $w[] = 'paye_par_bon';

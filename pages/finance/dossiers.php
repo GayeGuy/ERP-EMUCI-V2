@@ -319,7 +319,7 @@ include __DIR__ . '/../../templates/header.php';
       'bon'        => ['Bons de commande, dossier pas encore ouvert', fin_fcfa($kpi['n_etape_bon'] ?? 0)],
       'ouvert'     => ['Payés chez CIL, pas encore reçus', fin_fcfa($kpi['n_ouvert'] ?? 0)],
       'recu'       => ['Reçus chez EMUCI, pas encore posés', fin_fcfa($kpi['n_recu'] ?? 0)],
-      'reconcilie' => ['Réconciliés, pas encore posés', fin_fcfa($kpi['n_reconcilie'] ?? 0)],
+      'reconcilie' => ['Réconciliés dans X3, posés ou non', fin_fcfa($kpi['n_reconcilies'] ?? 0)],
       'pose'       => ['Plaques posées', fin_fcfa($kpi['n_pose'] ?? 0)],
   ] as $k => [$sous, $n]): $i++; ?>
   <a class="fin-etape <?= $f['etape'] === $k ? 'actif' : '' ?>" href="<?= h($lien(['etape' => $f['etape'] === $k ? '' : $k, 'page' => ''])) ?>">
