@@ -1076,7 +1076,7 @@ function fin_consolider(): array {
 // période mais reçu dedans s'affichait quand même, et l'écran semblait ignorer
 // le filtre. Le choix est maintenant explicite (liste « Période selon »).
 const FIN_PERIODES = [
-    'paiement'  => 'Paiement (sinon réception)',
+    'paiement'  => 'Paiement (sinon réception, pose…)',
     'reception' => 'Réception chez EMUCI',
     'pose'      => 'Pose des plaques',
 ];
@@ -1084,9 +1084,10 @@ function fin_periode_sql(string $periode): string {
     switch ($periode) {
         case 'reception': return 'date_reception::date';
         case 'pose':      return 'date_pose';
-        // Bon reçu (dossier pas encore ouvert) : ni paiement CIL ni réception,
-        // daté par sa ligne Caisse (date_ref) pour rester visible.
-        default:          return "COALESCE(date_paiement, date_reception::date, CASE WHEN etape = 'bon' THEN date_ref END)";
+        // Sans paiement CIL ni réception (posé connu seulement d'OptoPlate / X3,
+        // bon pas encore ouvert…) : date de référence du dossier (pose, caisse,
+        // réception du bon), sinon le dossier n'entrerait dans aucune période.
+        default:          return 'COALESCE(date_paiement, date_reception::date, date_ref)';
     }
 }
 
