@@ -1361,6 +1361,54 @@ function fin_export_colonnes(): array {
     ];
 }
 
+// Onglet « Tableau de bord » : les colonnes du tableau de bord remis par la
+// Finance (TABLEAU DE BORD FINANCE.xlsx), dans son ordre et sous ses titres,
+// sans colonne en plus. Même forme que fin_export_colonnes() ; un groupe
+// marqué vertical (3e élément) est une colonne seule dont le titre occupe les
+// deux lignes d'en-tête (Type enrôlement, Type de dossier).
+function fin_tableau_colonnes(): array {
+    $si  = fn(string $drapeau, string $col) => fn(array $d) => $d[$drapeau] ? $d[$col] : null;
+    $cat = fn(string $drapeau) => fn(array $d) => $d[$drapeau] ? fin_categorie_libelle($d['genre']) : null;
+    return [
+        ['Dossier ouvert CIL', [
+            ["Date d'ouverture", $si('est_ouvert', 'date_ouverture'), 'date', 12],
+            ['Chrono', $si('est_ouvert', 'chrono'), 'txt', 16],
+            ['VIN', $si('est_ouvert', 'vin'), 'txt', 20],
+            ['Genre', $cat('est_ouvert'), 'txt', 14],
+            ['Client', $si('est_ouvert', 'client'), 'txt', 30],
+            ['Montant', $si('est_ouvert', 'montant_dossier'), 'num', 12],
+        ]],
+        ['Dossier reçu', [
+            ['Date de création', $si('est_recu', 'date_reception'), 'date', 12],
+            // Reimmat : pas de chrono CIL, le numéro NSIIV en tient lieu.
+            ['Chrono', fn($d) => $d['est_recu'] ? ($d['chrono'] ?: $d['nsiiv']) : null, 'txt', 18],
+            ['VIN', $si('est_recu', 'vin'), 'txt', 20],
+            ['Genre', $cat('est_recu'), 'txt', 14],
+            ['Client', $si('est_recu', 'client'), 'txt', 30],
+            ['Montant', $si('est_recu', 'montant_attendu'), 'num', 12],
+        ]],
+        ['Type enrôlement', [['Type enrôlement', fn($d) => FIN_CANAUX[$d['canal']] ?? null, 'txt', 12]], true],
+        ['Type de dossier', [['Type de dossier', 'type_dossier', 'txt', 11]], true],
+        ['Réconciliation', [
+            ['VIN réconcilié', $si('est_reconcilie', 'vin'), 'txt', 20],
+            ['Montant réconcilié', $si('est_reconcilie', 'montant_reconcilie'), 'num', 12],
+            ['Date réconciliée', $si('est_reconcilie', 'date_reconciliation'), 'date', 12],
+        ]],
+        ['Production', [
+            ["Date d'installation", 'date_installation', 'date', 12],
+            ['Statut', 'statut_brique', 'txt', 26],
+            ['Plaque avant', 'plaque_avant', 'txt', 13],
+            ['Plaque arrière', 'plaque_arriere', 'txt', 13],
+            ['Date pose', 'date_pose', 'date', 12],
+        ]],
+    ];
+}
+
+/** Valeur d'une colonne (fin_export_colonnes / fin_tableau_colonnes) pour un dossier. */
+function fin_colonne_valeur(array $c, array $d) {
+    return is_callable($c[1]) ? $c[1]($d) : ($d[$c[1]] ?? null);
+}
+
 function fin_xlsx_lettre(int $i): string {
     $s = '';
     for ($i++; $i > 0; $i = intdiv($i - 1, 26)) $s = chr(65 + ($i - 1) % 26) . $s;
@@ -1381,9 +1429,10 @@ function fin_xlsx_cellule(string $ref, $v, string $type, int $style = 0): string
 // Écrit l'export des dossiers filtrés dans un .xlsx, ligne à ligne : plus de
 // 200 000 dossiers ne tiennent pas en mémoire dans PhpSpreadsheet.
 // Renvoie [chemin du fichier temporaire, nombre de dossiers].
-function fin_exporter_xlsx(string $where, array $params): array {
+// $groupes : colonnes de l'export (par défaut fin_export_colonnes()).
+function fin_exporter_xlsx(string $where, array $params, ?array $groupes = null): array {
     @set_time_limit(300);
-    $groupes  = fin_export_colonnes();
+    $groupes  = $groupes ?? fin_export_colonnes();
     $colonnes = array_merge(...array_map(fn($g) => $g[1], $groupes));
     $derniere = fin_xlsx_lettre(count($colonnes) - 1);
 
@@ -1398,15 +1447,19 @@ function fin_exporter_xlsx(string $where, array $params): array {
 
     // Ligne 1 : groupes (fusionnés) ; ligne 2 : en-têtes.
     $l1 = $l2 = ''; $fusions = []; $i = 0;
-    foreach ($groupes as [$titre, $cols]) {
+    foreach ($groupes as $g) {
+        [$titre, $cols] = $g;
+        $vertical = !empty($g[2]);
         $deb = $i;
         foreach ($cols as $c) {
             $ref = fin_xlsx_lettre($i);
             $l1 .= ($i === $deb && $titre !== '') ? fin_xlsx_cellule($ref . '1', $titre, 'txt', 1) : "<c r=\"{$ref}1\" s=\"1\"/>";
-            $l2 .= fin_xlsx_cellule($ref . '2', $c[0], 'txt', 2);
+            // Colonne seule à titre vertical : le titre couvre les deux lignes.
+            $l2 .= $vertical ? "<c r=\"{$ref}2\" s=\"1\"/>" : fin_xlsx_cellule($ref . '2', $c[0], 'txt', 2);
             $i++;
         }
-        if (count($cols) > 1 && $titre !== '') $fusions[] = fin_xlsx_lettre($deb) . '1:' . fin_xlsx_lettre($i - 1) . '1';
+        if ($vertical) $fusions[] = fin_xlsx_lettre($deb) . '1:' . fin_xlsx_lettre($deb) . '2';
+        elseif (count($cols) > 1 && $titre !== '') $fusions[] = fin_xlsx_lettre($deb) . '1:' . fin_xlsx_lettre($i - 1) . '1';
     }
     fwrite($f, '<row r="1" ht="20" customHeight="1">' . $l1 . '</row><row r="2" ht="30" customHeight="1">' . $l2 . '</row>');
 
@@ -1425,7 +1478,7 @@ function fin_exporter_xlsx(string $where, array $params): array {
             $r++;
             $x = '';
             foreach ($colonnes as $k => $c) {
-                $v = is_callable($c[1]) ? $c[1]($d) : ($d[$c[1]] ?? null);
+                $v = fin_colonne_valeur($c, $d);
                 $x .= fin_xlsx_cellule(fin_xlsx_lettre($k) . $r, $v, $c[2]);
             }
             fwrite($f, "<row r=\"$r\">$x</row>");

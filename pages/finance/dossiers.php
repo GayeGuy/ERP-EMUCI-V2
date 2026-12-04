@@ -91,6 +91,9 @@ $f = [
 // formulaire renvoie toujours la période affichée, qui cacherait un dossier
 // ancien.
 if ($f['q'] !== '') { $f['du'] = ''; $f['au'] = ''; }
+// Onglets : « Synthèse » (étapes, montants, exceptions) et « Tableau de bord »
+// (les dossiers présentés comme le tableau de bord de la Finance). Mêmes filtres.
+$vue = ($_GET['vue'] ?? '') === 'tableau' ? 'tableau' : 'synthese';
 
 // ── Export Excel des dossiers filtrés, au format du tableau de bord finance
 if (($_GET['export'] ?? '') === 'xlsx') {
@@ -98,13 +101,13 @@ if (($_GET['export'] ?? '') === 'xlsx') {
     session_write_close();
     [$where, $params] = fin_filtres_sql($f);
     try {
-        [$fichier, $nb] = fin_exporter_xlsx($where, $params);
+        [$fichier, $nb] = fin_exporter_xlsx($where, $params, $vue === 'tableau' ? fin_tableau_colonnes() : null);
     } catch (Throwable $e) {
         http_response_code(500);
         exit('Export impossible : ' . h($e->getMessage()));
     }
     audit_log((int)$user['id'], 'EXPORT', 'finance_dossiers', null, "Export Excel des dossiers : $nb dossier(s)");
-    $nom = 'suivi_dossiers_' . ($f['du'] ?: 'debut') . '_' . ($f['au'] ?: date('Y-m-d')) . '.xlsx';
+    $nom = ($vue === 'tableau' ? 'tableau_de_bord_' : 'suivi_dossiers_') . ($f['du'] ?: 'debut') . '_' . ($f['au'] ?: date('Y-m-d')) . '.xlsx';
     header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     header('Content-Disposition: attachment; filename="' . $nom . '"');
     header('Content-Length: ' . filesize($fichier));
@@ -123,17 +126,18 @@ if ($pret) {
     $kpi   = fin_kpis($where, $params);
     $total = (int)($kpi['total'] ?? 0);
     $lignes = db_fetch_all(
-        "SELECT cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
+        "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
                 montant_dossier, montant_attendu, montant_reconcilie, code_rec, ecart, etape, paye_par_bon,
-                " . implode(', ', array_keys(FIN_ANOMALIES)) . "
+                " . implode(', ', array_keys(FIN_ANOMALIES))) . "
          FROM fin_dossiers WHERE $where
          ORDER BY " . fin_periode_sql($f['periode']) . " DESC NULLS LAST, cle LIMIT $par_page OFFSET " . (($page - 1) * $par_page), $params);
     $couverture = fin_couverture();
     $genres = FIN_CATEGORIES;
 }
-$qs = array_filter($f, fn($v) => $v !== '');
+$f_vue = $f + ['vue' => $vue === 'tableau' ? 'tableau' : ''];
+$qs = array_filter($f_vue, fn($v) => $v !== '');
 $base_url = 'dossiers.php?' . http_build_query($qs);
-$lien = fn(array $sup) => 'dossiers.php?' . http_build_query(array_filter(array_merge($f, $sup), fn($v) => $v !== ''));
+$lien = fn(array $sup) => 'dossiers.php?' . http_build_query(array_filter(array_merge($f_vue, $sup), fn($v) => $v !== ''));
 
 function fin_fcfa($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 0, ',', ' '); }
 function fin_jours($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 1, ',', ' ') . ' j'; }
@@ -201,6 +205,24 @@ include __DIR__ . '/../../templates/header.php';
 .fin-src td{padding:4px 6px;border-bottom:1px solid #f1f5f9;vertical-align:top}
 .fin-src td:first-child{color:#64748b;width:38%}
 .fin-bandeau{display:none;align-items:center;gap:12px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:13px}
+.fin-onglets{display:flex;gap:4px;border-bottom:2px solid var(--border);margin-bottom:16px}
+.fin-onglet{padding:10px 18px;font-size:13.5px;font-weight:700;color:#64748b;text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-2px;display:inline-flex;align-items:center;gap:7px}
+.fin-onglet:hover{color:var(--navy)}
+.fin-onglet.actif{color:var(--navy);border-bottom-color:var(--blue)}
+.fin-tdb-wrap{overflow:auto;max-height:70vh}
+.fin-tdb{border-collapse:separate;border-spacing:0;font-size:12px;min-width:100%}
+.fin-tdb th,.fin-tdb td{border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:7px 9px;white-space:nowrap}
+/* !important : le style global des th (templates/header.php) impose déjà le sien. */
+.fin-tdb thead th{position:sticky;background:#e8ecf7 !important;color:var(--navy) !important;font-weight:800;text-align:center;z-index:2;text-transform:none;letter-spacing:0}
+.fin-tdb thead tr:first-child th{top:0;background:var(--navy) !important;color:white !important;font-size:11.5px;text-transform:uppercase;letter-spacing:.4px;height:34px}
+.fin-tdb thead tr:first-child th.vert{background:#e8ecf7 !important;color:var(--navy) !important;text-transform:none;letter-spacing:0;font-size:12px;vertical-align:middle}
+.fin-tdb thead tr:nth-child(2) th{top:34px;font-size:11.5px}
+.fin-tdb th.g-deb,.fin-tdb td.g-deb{border-left:2px solid #94a3b8}
+.fin-tdb td.num{text-align:right;font-variant-numeric:tabular-nums}
+.fin-tdb td.vide{color:#cbd5e1;text-align:center}
+.fin-tdb tbody tr{cursor:pointer}
+.fin-tdb tbody tr:nth-child(even) td{background:#fafbfd}
+.fin-tdb tbody tr:hover td{background:#eef2ff}
 @media(max-width:900px){.fin-flux{grid-template-columns:repeat(2,1fr)}.fin-etape:nth-child(3){border-left:none}.fin-etape:nth-child(n+3){border-top:1px solid var(--border)}.fin-timeline,.fin-kv{grid-template-columns:repeat(2,1fr)}}
 </style>
 
@@ -213,7 +235,13 @@ include __DIR__ . '/../../templates/header.php';
 
 <div class="fin-bandeau" id="fin-bandeau" role="status"></div>
 
+<nav class="fin-onglets" aria-label="Vues du suivi des dossiers">
+  <a class="fin-onglet <?= $vue === 'synthese' ? 'actif' : '' ?>" href="<?= h($lien(['vue' => '', 'page' => ''])) ?>" <?= $vue === 'synthese' ? 'aria-current="page"' : '' ?>><i class="ph ph-chart-bar" aria-hidden="true"></i> Synthèse</a>
+  <a class="fin-onglet <?= $vue === 'tableau' ? 'actif' : '' ?>" href="<?= h($lien(['vue' => 'tableau', 'page' => ''])) ?>" <?= $vue === 'tableau' ? 'aria-current="page"' : '' ?>><i class="ph ph-table" aria-hidden="true"></i> Tableau de bord</a>
+</nav>
+
 <form class="fin-toolbar" method="GET">
+  <?php if ($vue === 'tableau'): ?><input type="hidden" name="vue" value="tableau"><?php endif; ?>
   <div class="fin-fg"><label for="f-du">Du</label><input type="date" id="f-du" name="du" value="<?= h($f['du']) ?>"></div>
   <div class="fin-fg"><label for="f-au">Au</label><input type="date" id="f-au" name="au" value="<?= h($f['au']) ?>"></div>
   <div class="fin-fg"><label for="f-periode">Période selon</label>
@@ -244,9 +272,10 @@ include __DIR__ . '/../../templates/header.php';
     </select></div>
   <div class="fin-fg"><label for="f-q">VIN, chrono, NSIIV, immat.</label><input type="search" id="f-q" name="q" value="<?= h($f['q']) ?>" placeholder="Rechercher" style="width:180px"></div>
   <button type="submit" class="btn btn-primary">Filtrer</button>
-  <a href="dossiers.php" class="btn btn-secondary">Réinitialiser</a>
+  <a href="dossiers.php<?= $vue === 'tableau' ? '?vue=tableau' : '' ?>" class="btn btn-secondary">Réinitialiser</a>
 </form>
 
+<?php if ($vue === 'synthese'): ?>
 <div class="fin-flux" aria-label="Dossiers par étape">
   <?php $i = 0; foreach ([
       'ouvert'     => ['Payés chez CIL, pas encore reçus', fin_fcfa($kpi['n_ouvert'] ?? 0)],
@@ -319,6 +348,7 @@ include __DIR__ . '/../../templates/header.php';
   </table>
   <?php if ($peut_importer): ?><div style="margin-top:8px"><a href="imports.php">Importer un export ou synchroniser l'API CIL</a></div><?php endif; ?>
 </details>
+<?php endif; ?>
 
 <div class="card" style="padding:0;overflow:hidden">
   <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
@@ -332,6 +362,38 @@ include __DIR__ . '/../../templates/header.php';
       <?php endif; ?>
     </div>
   </div>
+  <?php if ($vue === 'tableau'): $tdb = fin_tableau_colonnes(); ?>
+  <div class="fin-tdb-wrap">
+  <table class="fin-tdb">
+    <thead>
+      <tr>
+        <?php foreach ($tdb as $g): $vert = !empty($g[2]); ?>
+        <th class="g-deb <?= $vert ? 'vert' : '' ?>" <?= $vert ? 'rowspan="2"' : 'colspan="' . count($g[1]) . '"' ?> scope="<?= $vert ? 'col' : 'colgroup' ?>"><?= h($g[0]) ?></th>
+        <?php endforeach; ?>
+      </tr>
+      <tr>
+        <?php foreach ($tdb as $g): if (!empty($g[2])) continue; foreach ($g[1] as $i => $c): ?>
+        <th class="<?= $i === 0 ? 'g-deb' : '' ?>" scope="col"><?= h($c[0]) ?></th>
+        <?php endforeach; endforeach; ?>
+      </tr>
+    </thead>
+    <tbody>
+    <?php if (!$lignes): ?>
+      <tr><td colspan="<?= array_sum(array_map(fn($g) => count($g[1]), $tdb)) ?>" style="text-align:center;padding:36px;color:#64748b">Aucun dossier pour ces filtres.</td></tr>
+    <?php endif; ?>
+    <?php foreach ($lignes as $l): ?>
+      <tr class="clic" data-cle="<?= h($l['cle']) ?>" tabindex="0">
+        <?php foreach ($tdb as $g): foreach ($g[1] as $i => $c):
+            $v = fin_colonne_valeur($c, $l);
+            $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')); ?>
+        <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?>><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?></td>
+        <?php endforeach; endforeach; ?>
+      </tr>
+    <?php endforeach; ?>
+    </tbody>
+  </table>
+  </div>
+  <?php else: ?>
   <div class="table-wrap">
   <table class="fin-table">
     <thead><tr>
@@ -366,6 +428,7 @@ include __DIR__ . '/../../templates/header.php';
     </tbody>
   </table>
   </div>
+  <?php endif; ?>
   <?= pagination($total, $par_page, $page, $base_url) ?>
 </div>
 
