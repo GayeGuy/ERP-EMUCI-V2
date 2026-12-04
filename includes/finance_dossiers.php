@@ -138,7 +138,80 @@ const FIN_ANOMALIES = [
 // migration_finance_04 passée.
 function fin_anomalies(): array {
     return FIN_ANOMALIES + (fin_bons_pret() ? ['a_ecart_bon' => 'Prix du bon ≠ montant attendu'] : [])
-        + (fin_paiements_pret() ? ['a_reliquat' => 'Posé avec un reste à payer'] : []);
+        + (fin_paiements_pret() ? ['a_reliquat' => 'Posé avec un reste à payer'] : [])
+        + (fin_trop_percu_pret() ? ['a_trop_percu' => 'Trop-perçu à traiter'] : []);
+}
+
+// Trop-perçu (migration_finance_06) installé ?
+function fin_trop_percu_pret(): bool {
+    static $ok = null;
+    if ($ok === null) {
+        try { $ok = fin_paiements_pret() && (bool)db_fetch_value("SELECT to_regclass('public.fin_trop_percu') IS NOT NULL AND EXISTS (
+                SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                  AND table_name = 'fin_dossiers' AND column_name = 'a_trop_percu')"); }
+        catch (Throwable $e) { $ok = false; }
+    }
+    return $ok;
+}
+
+// Décisions possibles sur un trop-perçu ; seule « à traiter » garde l'alarme.
+const FIN_DECISIONS_TROP_PERCU = [
+    'a_traiter'  => 'À traiter',
+    'rembourser' => 'À rembourser',
+    'rembourse'  => 'Remboursé',
+    'avoir'      => 'Conservé en avoir',
+    'erreur'     => 'Erreur de saisie, à corriger',
+];
+
+// Ancien prix CIL (BKE, KGO), présumé payé par un dossier antérieur aux
+// données de l'API qui règle un reliquat en caisse.
+const FIN_ANCIEN_PRIX_CIL = ['MOTO' => 6300, 'AUTO' => 13300, 'SEMI' => 13300];
+
+// Enregistre la décision prise sur un trop-perçu (fiche du dossier).
+function fin_trop_percu_decider(string $cle, string $decision, string $commentaire, int $uid): void {
+    if (!isset(FIN_DECISIONS_TROP_PERCU[$decision])) throw new RuntimeException('Décision inconnue.');
+    $d = db_fetch_one("SELECT cle, trop_percu FROM fin_dossiers WHERE cle = ?", [$cle]);
+    if (!$d || (float)$d['trop_percu'] <= 0) throw new RuntimeException('Ce dossier n\'a pas de trop-perçu.');
+    $commentaire = mb_substr(trim($commentaire), 0, 500);
+    db_begin();
+    try {
+        db_query("INSERT INTO fin_trop_percu (cle, montant, decision, commentaire, decide_par, decide_le)
+                  VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                  ON CONFLICT (cle) DO UPDATE SET montant = EXCLUDED.montant, decision = EXCLUDED.decision,
+                      commentaire = EXCLUDED.commentaire, decide_par = EXCLUDED.decide_par, decide_le = CURRENT_TIMESTAMP",
+                 [$cle, $d['trop_percu'], $decision, $commentaire !== '' ? $commentaire : null, $uid]);
+        db_query("UPDATE fin_dossiers SET a_trop_percu = ? WHERE cle = ?", [$decision === 'a_traiter' ? 't' : 'f', $cle]);
+        db_commit();
+    } catch (Throwable $e) {
+        db_rollback();
+        throw $e;
+    }
+    require_once __DIR__ . '/audit.php';
+    audit_log($uid, 'UPDATE', 'finance_dossiers', null, "Trop-perçu $cle (" . number_format((float)$d['trop_percu'], 0, ',', ' ')
+            . ' F) : ' . FIN_DECISIONS_TROP_PERCU[$decision] . ($commentaire !== '' ? " — $commentaire" : ''));
+}
+
+// Alarme : chaque nouveau trop-perçu est inscrit « à traiter » et signalé par
+// notification aux utilisateurs qui peuvent modifier le suivi des dossiers.
+function fin_trop_percu_signaler(): int {
+    $nouveaux = db_fetch_all("INSERT INTO fin_trop_percu (cle, montant, notifie_le)
+        SELECT cle, trop_percu, CURRENT_TIMESTAMP FROM fin_dossiers d
+        WHERE trop_percu > 0 AND NOT EXISTS (SELECT 1 FROM fin_trop_percu t WHERE t.cle = d.cle)
+        RETURNING cle, montant");
+    if (!$nouveaux) return 0;
+    $n = count($nouveaux);
+    $total = array_sum(array_map(fn($r) => (float)$r['montant'], $nouveaux));
+    $ex = implode(', ', array_slice(array_column($nouveaux, 'cle'), 0, 5)) . ($n > 5 ? '…' : '');
+    $dest = db_fetch_all("SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE u.actif = 1 AND (r.slug IN ('admin', 'superadmin') OR EXISTS (
+            SELECT 1 FROM permissions p WHERE p.role_id = u.role_id AND p.module = 'finance_dossiers' AND p.can_update = 1))");
+    require_once __DIR__ . '/notifications.php';
+    foreach ($dest as $u)
+        notif_create('info', "Trop-perçu : $n dossier(s) à traiter",
+            "Montant payé supérieur au prix homologué (total " . number_format($total, 0, ',', ' ') . " F) : $ex. "
+            . "Choisissez la suite à donner sur la fiche de chaque dossier.",
+            (int)$u['id'], '/pages/finance/dossiers.php?anomalie=a_trop_percu');
+    return $n;
 }
 
 // Point caisse (migration_finance_05) installé ?
@@ -1011,6 +1084,11 @@ function fin_consolider(): array {
         if ($date_immat) $cols[] = 'date_immatriculation';
         if ($bons) array_push($cols, 'date_bon', 'montant_bon', 'a_ecart_bon');
         if ($pai) array_push($cols, 'montant_caisse', 'date_paiement_caisse', 'montant_paye', 'reste_a_payer', 'a_reliquat');
+        $tp = fin_trop_percu_pret();
+        if ($tp) array_push($cols, 'montant_cil_presume', 'trop_percu', 'a_trop_percu');
+        // Ancien prix CIL présumé et trop-perçu : ne concernent que les dossiers
+        // payés en caisse, recalculés après coup sur ces seules lignes (plus bas).
+        $paye = 'z.montant_paye';
         // Formules : services fixes additionnés par catégorie (prix manquant pour
         // un service = montant inconnu) ; un service variable (reliquat) accepte
         // le complément réconcilié au-delà. Une formule par site l'emporte sur une
@@ -1126,10 +1204,11 @@ function fin_consolider(): array {
                 z.formule_attente" : '') . ($date_immat ? ", z.date_immatriculation" : '') . ($bons ? ",
                 z.date_bon, z.montant_bon,
                 z.montant_bon IS NOT NULL AND COALESCE(z.montant_attendu, 0) > 0 AND z.montant_bon <> z.montant_attendu" : '') . ($pai ? ",
-                z.montant_caisse, z.date_paiement_caisse, z.montant_paye,
-                CASE WHEN z.sans_rec AND z.montant_attendu IS NOT NULL THEN GREATEST(z.montant_attendu - COALESCE(z.montant_paye, 0), 0) END,
+                z.montant_caisse, z.date_paiement_caisse, $paye,
+                CASE WHEN z.sans_rec AND z.montant_attendu IS NOT NULL THEN GREATEST(z.montant_attendu - COALESCE($paye, 0), 0) END,
                 z.est_pose AND z.sans_rec AND z.montant_attendu IS NOT NULL
-                    AND COALESCE(z.montant_paye, 0) < z.montant_attendu - " . (int)FIN_TOLERANCE_ECART : '') . "
+                    AND COALESCE($paye, 0) < z.montant_attendu - " . (int)FIN_TOLERANCE_ECART : '') . ($tp ? ",
+                NULL::numeric, NULL::numeric, false" : '') . "
             FROM (
                 -- Dossier rattaché à plusieurs sites (pas encore posé) dont la
                 -- formule retenue est une formule par site : il attend la pose,
@@ -1189,8 +1268,10 @@ function fin_consolider(): array {
                         (bo.cle IS NOT NULL) AS bon_annexe,
                         COALESCE(NULLIF(x.montant_ttc, 0), round(x.montant_ht * " . (1 + FIN_TVA) . "), x.montant_reconcilie) AS x3_ttc,
                         substring(COALESCE(a.chrono, r.chrono, g.chrono, x.chrono, c.chrono, pa.chrono) FROM '^[A-Z]{3}') AS centre_chrono,
-                        (COALESCE(a.type_client, '') = 'CONCESSIONNAIRE' OR bo.cle IS NOT NULL
-                            OR COALESCE(c.concessionnaire, '') <> '') AS concession,
+                        -- Concessionnaire payant par bon (API CIL, annexe ou caisse) : prix
+                        -- homologué ; un concessionnaire qui paie en espèces suit son centre.
+                        ((COALESCE(a.type_client, '') = 'CONCESSIONNAIRE' AND COALESCE(a.mode_paiement, '') = 'BON')
+                            OR bo.cle IS NOT NULL OR COALESCE(c.n_bon, '') <> '' OR COALESCE(c.statut, '') = 'FACTURE_BON') AS concession,
                         pa.montant AS montant_caisse, pa.date_paiement AS date_paiement_caisse,
                         p.date_installation,                              -- OptoPlate
                         COALESCE(x.date_pose, p.date_installation::date) AS date_pose,   -- X3, sinon OptoPlate
@@ -1226,6 +1307,28 @@ function fin_consolider(): array {
                 CROSS JOIN LATERAL (SELECT COALESCE(fo.mode = 'site' AND cardinality(sc.site_ids) > 1, false) AS attente) fa
             ) z");
         db_query("CREATE INDEX ON fin_t_new (cle)");
+        if ($tp) {
+            // Dossiers BKE/KGO payés en caisse : ancien prix CIL présumé payé
+            // (absent de l'API, reliquat inférieur au prix homologué), puis
+            // montant payé, reste, trop-perçu (alarme levée par une décision).
+            $ancien = 'CASE ' . fin_categorie_sql('n.genre');
+            foreach (FIN_ANCIEN_PRIX_CIL as $c => $m) $ancien .= ' WHEN ' . get_db()->quote($c) . " THEN $m";
+            $ancien .= ' END';
+            $tol = (int)FIN_TOLERANCE_ECART;
+            db_query("UPDATE fin_t_new t SET montant_cil_presume = c.pr, montant_paye = c.paye,
+                    reste_a_payer = CASE WHEN t.montant_attendu IS NOT NULL THEN GREATEST(t.montant_attendu - c.paye, 0) END,
+                    a_reliquat = t.est_pose AND t.montant_attendu IS NOT NULL AND c.paye < t.montant_attendu - $tol,
+                    trop_percu = CASE WHEN c.paye > t.montant_attendu + $tol THEN c.paye - t.montant_attendu END,
+                    a_trop_percu = COALESCE(c.paye > t.montant_attendu + $tol, false)
+                        AND NOT EXISTS (SELECT 1 FROM fin_trop_percu tp WHERE tp.cle = t.cle AND tp.decision <> 'a_traiter')
+                FROM (SELECT p.cle, p.pr, COALESCE(p.montant_dossier, 0) + p.montant_caisse + COALESCE(p.pr, 0) AS paye
+                      FROM (SELECT n.cle, n.montant_dossier, n.montant_caisse,
+                                   CASE WHEN n.montant_dossier IS NULL AND n.montant_attendu IS NOT NULL
+                                             AND n.montant_caisse < n.montant_attendu - $tol THEN $ancien END AS pr
+                            FROM fin_t_new n
+                            WHERE n.montant_caisse IS NOT NULL AND substring(n.chrono FROM '^[A-Z]{3}') IN ($sans_rec_sql)) p) c
+                WHERE c.cle = t.cle");
+        }
         $supprimes = db_query("DELETE FROM fin_dossiers d WHERE NOT EXISTS (SELECT 1 FROM fin_t_new n WHERE n.cle = d.cle)")->rowCount();
         $comp = array_values(array_diff($cols, ['cle', 'maj_le']));
         $res = db_query("INSERT INTO fin_dossiers (" . implode(', ', $cols) . ")
@@ -1235,12 +1338,13 @@ function fin_consolider(): array {
                      . implode(', ', array_map(fn($c) => "EXCLUDED.$c", $comp)) . ")");
         $ecrits = $res->rowCount();
         $nb = (int)db_fetch_value("SELECT COUNT(*) FROM fin_t_new");
+        $trop_nouveaux = $tp ? fin_trop_percu_signaler() : 0;
         db_commit();
     } catch (Throwable $e) {
         db_rollback();
         throw $e;
     }
-    return ['dossiers' => $nb, 'modifies' => $ecrits, 'supprimes' => $supprimes,
+    return ['dossiers' => $nb, 'modifies' => $ecrits, 'supprimes' => $supprimes, 'trop_percus_nouveaux' => $trop_nouveaux,
             'duree_ms' => (int)round((microtime(true) - $t0) * 1000)];
 }
 
@@ -1372,6 +1476,9 @@ function fin_dossier_detail(string $cle): ?array {
         'optoplate' => db_fetch_all("SELECT * FROM fin_src_pose WHERE vin = ? OR nsiiv = ? ORDER BY date_installation", [$vin, $ns]),
     ];
     if (fin_bons_pret()) $d['sources']['bons'] = db_fetch_all("SELECT * FROM fin_src_bons WHERE vin = ?", [$vin]);
+    $d['trop_percu_decision'] = fin_trop_percu_pret()
+        ? db_fetch_one("SELECT t.decision, t.commentaire, t.decide_le, u.prenom || ' ' || u.nom AS decide_par
+                        FROM fin_trop_percu t LEFT JOIN users u ON u.id = t.decide_par WHERE t.cle = ?", [$cle]) : null;
     if (fin_paiements_pret()) $d['sources']['paiements'] = db_fetch_all(
         "SELECT * FROM fin_src_paiements WHERE vin = ? OR chrono = ? ORDER BY date_paiement DESC", [$vin, $ch]);
     return $d;
@@ -1664,6 +1771,8 @@ function fin_export_colonnes(): array {
             ['Date paiement caisse', fn($d) => $d['date_paiement_caisse'] ?? null, 'date', 12],
             ['Montant payé', fn($d) => $d['montant_paye'] ?? null, 'num', 12],
             ['Reste à payer', fn($d) => $d['reste_a_payer'] ?? null, 'num', 12],
+            ['Dont présumé payé chez CIL', fn($d) => $d['montant_cil_presume'] ?? null, 'num', 12],
+            ['Trop-perçu', fn($d) => $d['trop_percu'] ?? null, 'num', 12],
         ]],
         ['Contrôle', [
             ['Montant attendu', 'montant_attendu', 'num', 12],

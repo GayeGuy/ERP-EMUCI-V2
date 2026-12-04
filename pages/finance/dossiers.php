@@ -22,6 +22,7 @@ $active_page = 'finance_dossiers';
 $pret          = fin_module_pret();
 $peut_importer = can('finance_dossiers', 'can_create');
 $peut_exporter = can('finance_dossiers', 'can_export');
+$peut_modifier = can('finance_dossiers', 'can_update');
 
 // ── AJAX ────────────────────────────────────────────────────
 if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -38,6 +39,16 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
         json_response(true, '', $d);
     }
 
+    if ($action === 'trop_percu') {
+        if (!$peut_modifier) json_response(false, 'Action réservée.');
+        $cle = (string)($_POST['cle'] ?? '');
+        try {
+            fin_trop_percu_decider($cle, (string)($_POST['decision'] ?? ''), (string)($_POST['commentaire'] ?? ''), (int)$user['id']);
+        } catch (RuntimeException $e) {
+            json_response(false, $e->getMessage());
+        }
+        json_response(true, 'Décision enregistrée.', fin_dossier_detail($cle));
+    }
     if ($action === 'actualiser_cil') {
         if (!$peut_importer) json_response(false, 'Action réservée.');
         $d = fin_dossier_detail((string)($_POST['cle'] ?? ''));
@@ -76,9 +87,11 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // ── PAGE ────────────────────────────────────────────────────
+// Dates vides à l'ouverture : toutes les dates, les autres filtres
+// (étape, exception, canal…) portent sur l'ensemble des dossiers.
 $f = [
-    'du'       => trim($_GET['du'] ?? '') ?: date('Y-m-d', strtotime('-30 days')),
-    'au'       => trim($_GET['au'] ?? '') ?: date('Y-m-d'),
+    'du'       => trim($_GET['du'] ?? ''),
+    'au'       => trim($_GET['au'] ?? ''),
     'periode'  => isset(FIN_PERIODES[$_GET['periode'] ?? '']) ? $_GET['periode'] : 'paiement',
     'canal'    => trim($_GET['canal'] ?? ''),
     'type'     => trim($_GET['type'] ?? ''),
@@ -92,7 +105,8 @@ $f = [
 // ancien. De même la liste des dossiers sans chrono, à traiter quelle que
 // soit leur date (bons pas encore ouverts…). La période reste dans le
 // formulaire et les liens : retirer le filtre la retrouve.
-$toutes_dates = $f['q'] !== '' || $f['anomalie'] === 'sans_chrono';
+// Recherche, « Sans chrono CIL » et trop-perçu (alarme) : toutes dates.
+$toutes_dates = $f['q'] !== '' || in_array($f['anomalie'], ['sans_chrono', 'a_trop_percu'], true);
 $f_sql = $toutes_dates ? ['du' => '', 'au' => ''] + $f : $f;
 // Onglets : « Synthèse » (étapes, montants, exceptions) et « Tableau de bord »
 // (les dossiers présentés comme le tableau de bord de la Finance). Mêmes filtres.
@@ -130,6 +144,9 @@ if ($pret) {
     // Carte « Sans chrono CIL » : comptée comme sa liste, toutes dates.
     [$w_sc, $p_sc] = fin_filtres_sql(['du' => '', 'au' => ''] + $f);
     $kpi['n_sans_chrono'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND chrono IS NULL", $p_sc);
+    // Carte « Trop-perçu à traiter » : alarme, toutes dates comme sa liste.
+    if (isset(fin_anomalies()['a_trop_percu']))
+        $kpi['a_trop_percu'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND a_trop_percu", $p_sc);
     $total = (int)($kpi['total'] ?? 0);
     $lignes = db_fetch_all(
         "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
@@ -192,6 +209,10 @@ include __DIR__ . '/../../templates/header.php';
 .fin-pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;white-space:nowrap;margin:1px 2px 1px 0}
 .fin-pill.ouvert{background:#f1f5f9;color:#334155}.fin-pill.recu{background:#dbeafe;color:#1e40af}
 .fin-pill.reconcilie{background:#ede9fe;color:#5b21b6}.fin-pill.pose{background:#dcfce7;color:#166534}
+.fin-tp{margin-top:14px;padding:12px 14px;border:1px solid #fed7aa;background:#fff7ed;border-radius:12px}
+.fin-tp-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.fin-tp-form select,.fin-tp-form input{padding:7px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;font-family:inherit;background:white}
+.fin-tp-form input{flex:1;min-width:220px}
 .fin-pill.alerte{background:#ffedd5;color:#9a3412}.fin-pill.bon{background:#e0f2fe;color:#075985}
 .fin-ecart-neg{color:#b91c1c;font-weight:700}.fin-ecart-pos{color:#b45309;font-weight:700}
 .fin-modal-bg{display:none;position:fixed;inset:0;background:rgba(6,3,58,.45);z-index:2000;align-items:flex-start;justify-content:center;padding:24px 16px;overflow-y:auto}
@@ -342,7 +363,7 @@ include __DIR__ . '/../../templates/header.php';
   <?php foreach (fin_anomalies() as $k => $l): $n = (int)($kpi[$k] ?? 0); ?>
   <a class="fin-alerte <?= $n === 0 ? 'zero' : '' ?> <?= $f['anomalie'] === $k ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === $k ? '' : $k, 'page' => ''])) ?>">
     <div class="v"><?= fin_fcfa($n) ?></div>
-    <div class="l"><?= h($l) ?><?= $k === 'a_ecart' && $n ? ' · ' . fin_fcfa($kpi['mt_ecart']) . ' FCFA' : '' ?></div>
+    <div class="l"><?= h($l) ?><?= $k === 'a_ecart' && $n ? ' · ' . fin_fcfa($kpi['mt_ecart']) . ' FCFA' : '' ?><?= $k === 'a_trop_percu' ? ', toutes dates' : '' ?></div>
   </a>
   <?php endforeach; ?>
   <a class="fin-alerte info <?= $f['anomalie'] === 'bon' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'bon' ? '' : 'bon', 'page' => ''])) ?>">
@@ -470,6 +491,8 @@ include __DIR__ . '/../../templates/header.php';
 
 <script>
 const FIN_PEUT_IMPORTER = <?= $peut_importer ? 'true' : 'false' ?>;
+const FIN_PEUT_MODIFIER = <?= $peut_modifier ? 'true' : 'false' ?>;
+const FIN_DECISIONS_TP = <?= json_encode(FIN_DECISIONS_TROP_PERCU, JSON_UNESCAPED_UNICODE) ?>;
 const FIN_ANOMALIES = <?= json_encode(fin_anomalies(), JSON_UNESCAPED_UNICODE) ?>;
 const FIN_SOURCES = <?= json_encode(FIN_SOURCES, JSON_UNESCAPED_UNICODE) ?>;
 const finEsc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -528,9 +551,25 @@ function finRendre(d) {
     +kv('Réconcilié (X3)', finNb(d.montant_reconcilie)) + kv('Écart', ecart)
     + kv('HT / TTC (X3)', finNb(d.montant_ht) + ' / ' + finNb(d.montant_ttc)) + kv('N° facture', finEsc(d.n_facture)) + kv('Caisse', finEsc(d.caisse_statut))
     + (d.montant_caisse != null || d.reste_a_payer != null ? kv('Payé en caisse', d.montant_caisse != null ? finNb(d.montant_caisse) + (d.date_paiement_caisse ? `<div class="fin-sub">dernier paiement le ${finDate(d.date_paiement_caisse)}</div>` : '') : '—')
-        + kv('Montant payé', finNb(d.montant_paye) + '<div class="fin-sub">API CIL + caisse</div>') + kv('Reste à payer', finNb(d.reste_a_payer)) : '')
+        + kv('Montant payé', finNb(d.montant_paye) + `<div class="fin-sub">${d.montant_cil_presume != null
+            ? 'dont ' + finNb(d.montant_cil_presume) + ' présumés payés chez CIL (dossier antérieur à l’API)' : 'API CIL + caisse'}</div>`)
+        + kv('Reste à payer', finNb(d.reste_a_payer)) : '')
     + kv('Bon de commande', d.n_bon ? finEsc(d.n_bon) + `<div class="fin-sub">${[d.date_bon && 'du ' + finDate(d.date_bon), d.montant_bon != null && finNb(d.montant_bon) + ' FCFA'].filter(Boolean).join(' · ')}</div>` : '—')
     + '</div>';
+  // Trop-perçu : décision à prendre (seule « à traiter » garde l'alarme).
+  if (d.trop_percu != null && Number(d.trop_percu) > 0) {
+    const dec = d.trop_percu_decision || {};
+    const choix = Object.entries(FIN_DECISIONS_TP).map(([k, l]) => `<option value="${k}" ${k === (dec.decision || 'a_traiter') ? 'selected' : ''}>${finEsc(l)}</option>`).join('');
+    html += `<div class="fin-tp"><div class="fin-ttl">Trop-perçu : ${finNb(d.trop_percu)} FCFA</div>
+      <div class="fin-sub" style="margin-bottom:8px">Payé ${finNb(d.montant_paye)} pour un prix homologué de ${finNb(d.montant_attendu)}.
+        ${dec.decide_le ? 'Décision du ' + finDate(dec.decide_le) + (dec.decide_par ? ' par ' + finEsc(dec.decide_par) : '') : 'Aucune décision prise.'}</div>`
+      + (FIN_PEUT_MODIFIER
+        ? `<div class="fin-tp-form"><select id="fin-tp-dec" aria-label="Suite à donner au trop-perçu">${choix}</select>
+            <input type="text" id="fin-tp-com" maxlength="500" placeholder="Commentaire (n° de remboursement, motif…)" value="${finEsc(dec.commentaire || '')}" aria-label="Commentaire">
+            <button type="button" class="btn btn-primary btn-sm" id="fin-tp-ok">Enregistrer</button></div>`
+        : `<div>${finEsc(FIN_DECISIONS_TP[dec.decision || 'a_traiter'])}${dec.commentaire ? ' — ' + finEsc(dec.commentaire) : ''}</div>`)
+      + '</div>';
+  }
   // Seuls les dossiers CIL existent dans l'API (DGTTC et FDS portent un N° CIL sans y figurer).
   if (FIN_PEUT_IMPORTER && d.chrono && d.canal === 'CIL') {
     html += `<div style="margin-top:14px"><button type="button" class="btn btn-secondary btn-sm" id="fin-btn-cil">Actualiser depuis l'API CIL</button></div>`;
@@ -545,6 +584,16 @@ function finRendre(d) {
       .map(([k, v]) => `<tr><td>${finEsc(k.replace(/_/g, ' '))}</td><td>${finEsc(v)}</td></tr>`).join('') + '</table>').join('<hr style="border:none;border-top:1px dashed var(--border)">') + '</details>';
   });
   document.getElementById('fin-modal-corps').innerHTML = html;
+  const tp = document.getElementById('fin-tp-ok');
+  if (tp) tp.addEventListener('click', () => {
+    tp.disabled = true;
+    finPost({action: 'trop_percu', cle: d.cle, decision: document.getElementById('fin-tp-dec').value,
+             commentaire: document.getElementById('fin-tp-com').value}).then(r => {
+      tp.disabled = false;
+      if (!r.success) { toast(finEsc(r.message), 'danger'); return; }
+      toast(finEsc(r.message)); finRendre(r.data);
+    });
+  });
   const b = document.getElementById('fin-btn-cil');
   if (b) b.addEventListener('click', () => {
     b.disabled = true; b.textContent = 'Interrogation de CIL…';
