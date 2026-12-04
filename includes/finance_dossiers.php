@@ -134,6 +134,18 @@ function fin_module_pret(): bool {
 }
 
 // Services et formules installés (migration finance 02) ?
+// Date d'immatriculation (migration_finance_03) : absente tant que la
+// migration n'est pas passée, le suivi se calcule alors sans elle.
+function fin_date_immat_pret(): bool {
+    static $ok = null;
+    if ($ok === null) {
+        try { $ok = (bool)db_fetch_value("SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'fin_dossiers' AND column_name = 'date_immatriculation'"); }
+        catch (Throwable $e) { $ok = false; }
+    }
+    return $ok;
+}
+
 function fin_services_pret(): bool {
     static $ok = null;
     if ($ok === null) {
@@ -773,6 +785,8 @@ function fin_consolider(): array {
             'date_ref', 'maj_le'];
         $services = fin_services_pret();
         if ($services) array_push($cols, 'site', 'site_ids', 'formule_id', 'montant_variable', 'formule_attente');
+        $date_immat = fin_date_immat_pret();
+        if ($date_immat) $cols[] = 'date_immatriculation';
         // Formules : services fixes additionnés par catégorie (prix manquant pour
         // un service = montant inconnu) ; un service variable (reliquat) accepte
         // le complément réconcilié au-delà. Une formule par site l'emporte sur une
@@ -857,7 +871,7 @@ function fin_consolider(): array {
                 COALESCE(z.date_reception::date, z.date_paiement, z.date_pose, z.date_ouverture, z.date_caisse::date),
                 CURRENT_TIMESTAMP" . ($services ? ",
                 z.site, z.site_ids, z.formule_id, CASE WHEN $comparable AND $complement THEN z.montant_reconcilie - z.montant_attendu END,
-                z.formule_attente" : '') . "
+                z.formule_attente" : '') . ($date_immat ? ", z.date_immatriculation" : '') . "
             FROM (
                 -- Dossier rattaché à plusieurs sites (pas encore posé) dont la
                 -- formule retenue est une formule par site : il attend la pose,
@@ -906,6 +920,7 @@ function fin_consolider(): array {
                         COALESCE(r.premiere_creation, g.date_creation) AS date_reception,
                         r.statut AS statut_brique, r.motif_rejet,
                         g.date_creation AS date_enrolement, g.etat AS etat_cgi,
+                        g.date_validation AS date_immatriculation,          -- CGI « Date de validation »
                         x.code_rec, x.n_facture, x.montant_reconcilie, x.montant_ht, x.montant_ttc,
                         COALESCE(c.date_encaissement::date, x.reconcilie_le) AS date_reconciliation,
                         c.statut AS caisse_statut, c.n_bon, c.date_creation AS date_caisse,
@@ -1380,6 +1395,8 @@ function fin_tableau_colonnes(): array {
         ]],
         ['Dossier reçu', [
             ['Date de création', $si('est_recu', 'date_reception'), 'date', 12],
+            ["Date d'immatriculation", fn($d) => $d['est_recu'] ? ($d['date_immatriculation'] ?? null) : null, 'date', 12],
+            ['Immatriculation', $si('est_recu', 'immat'), 'txt', 12],
             // Reimmat : pas de chrono CIL, le numéro NSIIV en tient lieu.
             ['Chrono', fn($d) => $d['est_recu'] ? ($d['chrono'] ?: $d['nsiiv']) : null, 'txt', 18],
             ['VIN', $si('est_recu', 'vin'), 'txt', 20],

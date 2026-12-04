@@ -1,0 +1,11 @@
+-- ============================================================
+--  Finance 03 : date d'immatriculation du dossier (PostgreSQL)
+--
+--  Date de validation du dossier à l'export CGI (fin_src_cgi.date_validation),
+--  recopiée dans le suivi à chaque consolidation. Affichée dans la section
+--  « Dossier reçu » du tableau de bord, avec l'immatriculation.
+--  Après la migration : Finance → Imports → « Recalculer le suivi ».
+--
+--  À passer après migration_finance_01_dossiers.sql. Rejouable.
+-- ============================================================
+ALTER TABLE fin_dossiers ADD COLUMN IF NOT EXISTS date_immatriculation timestamp DEFAULT NULL;

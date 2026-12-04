@@ -385,7 +385,7 @@ include __DIR__ . '/../../templates/header.php';
       <tr class="clic" data-cle="<?= h($l['cle']) ?>" tabindex="0">
         <?php foreach ($tdb as $g): foreach ($g[1] as $i => $c):
             $v = fin_colonne_valeur($c, $l);
-            $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')); ?>
+            $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Immatriculation', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')); ?>
         <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?>><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?></td>
         <?php endforeach; endforeach; ?>
       </tr>
@@ -547,8 +547,9 @@ function finRendre(d) {
 })();
 
 // Paiements CIL récents : synchronisation en arrière-plan, au plus toutes
-// les <?= (int)FIN_SYNC_AUTO_HEURES ?> heures.
-finPost({action: 'sync_auto'}).then(r => {
+// les <?= (int)FIN_SYNC_AUTO_HEURES ?> heures. Lancée au chargement complet :
+// achParseJson (utilisée par finPost) n'est définie que dans le pied de page.
+document.addEventListener('DOMContentLoaded', () => finPost({action: 'sync_auto'}).then(r => {
   const b = document.getElementById('fin-bandeau');
   if (!r.success) { b.textContent = r.message; b.style.display = 'flex'; return; }
   if (r.data && r.data.synced && (r.data.ajoutees || r.data.maj)) {
@@ -556,7 +557,7 @@ finPost({action: 'sync_auto'}).then(r => {
       <a href="${finEsc(location.href)}" class="btn btn-secondary btn-sm">Actualiser l'écran</a>`;
     b.style.display = 'flex';
   }
-}).catch(() => {});
+}).catch(() => {}));
 </script>
 <?php endif; ?>
 
