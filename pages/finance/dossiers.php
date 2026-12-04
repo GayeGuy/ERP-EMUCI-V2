@@ -128,7 +128,7 @@ if ($pret) {
     $lignes = db_fetch_all(
         "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
                 montant_dossier, montant_attendu, montant_reconcilie, code_rec, ecart, etape, paye_par_bon,
-                " . implode(', ', array_keys(FIN_ANOMALIES))) . "
+                " . implode(', ', array_keys(fin_anomalies()))) . "
          FROM fin_dossiers WHERE $where
          ORDER BY " . fin_periode_sql($f['periode']) . " DESC NULLS LAST, cle LIMIT $par_page OFFSET " . (($page - 1) * $par_page), $params);
     $couverture = fin_couverture();
@@ -148,7 +148,7 @@ include __DIR__ . '/../../templates/header.php';
 .fin-toolbar{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:18px}
 .fin-fg label{display:block;font-size:12px;font-weight:700;color:#374151;margin-bottom:5px}
 .fin-fg select,.fin-fg input{padding:9px 12px;border:1.5px solid var(--border);border-radius:9px;font-size:13px;font-family:inherit;background:white}
-.fin-flux{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-bottom:18px;border:1px solid var(--border);border-radius:16px;overflow:hidden;background:white}
+.fin-flux{display:grid;grid-template-columns:repeat(5,1fr);gap:0;margin-bottom:18px;border:1px solid var(--border);border-radius:16px;overflow:hidden;background:white}
 .fin-etape{padding:16px 18px;text-decoration:none;color:inherit;position:relative;transition:background .15s}
 .fin-etape+.fin-etape{border-left:1px solid var(--border)}
 .fin-etape:hover{background:#f8fafc}
@@ -223,7 +223,17 @@ include __DIR__ . '/../../templates/header.php';
 .fin-tdb tbody tr{cursor:pointer}
 .fin-tdb tbody tr:nth-child(even) td{background:#fafbfd}
 .fin-tdb tbody tr:hover td{background:#eef2ff}
-@media(max-width:900px){.fin-flux{grid-template-columns:repeat(2,1fr)}.fin-etape:nth-child(3){border-left:none}.fin-etape:nth-child(n+3){border-top:1px solid var(--border)}.fin-timeline,.fin-kv{grid-template-columns:repeat(2,1fr)}}
+/* Identité du dossier figée à gauche : largeurs fixes pour les décalages. */
+.fin-tdb .fige{position:sticky;z-index:1;background:white}
+.fin-tdb thead .fige{z-index:3}
+.fin-tdb .fige-1{left:0;min-width:118px;max-width:118px}
+.fin-tdb .fige-2{left:118px;min-width:168px;max-width:168px}
+.fin-tdb .fige-3{left:286px;min-width:112px;max-width:112px}
+.fin-tdb .fige-4{left:398px;min-width:124px;max-width:124px}
+.fin-tdb .fige-5{left:522px;min-width:108px;max-width:108px;border-right:2px solid #94a3b8;box-shadow:4px 0 6px -4px rgba(6,3,58,.25)}
+.fin-tdb th.fige-g{left:0;border-right:2px solid #94a3b8}
+.fin-tdb td.fige{overflow:hidden;text-overflow:ellipsis}
+@media(max-width:900px){.fin-flux{grid-template-columns:repeat(2,1fr)}.fin-etape:nth-child(odd){border-left:none}.fin-etape:nth-child(n+3){border-top:1px solid var(--border)}.fin-timeline,.fin-kv{grid-template-columns:repeat(2,1fr)}}
 </style>
 
 <?php if (!$pret): ?>
@@ -267,10 +277,11 @@ include __DIR__ . '/../../templates/header.php';
   <div class="fin-fg"><label for="f-anomalie">Exception</label>
     <select id="f-anomalie" name="anomalie"><option value="">—</option>
       <option value="toutes" <?= $f['anomalie'] === 'toutes' ? 'selected' : '' ?>>Toutes les exceptions</option>
-      <?php foreach (FIN_ANOMALIES as $k => $l): ?><option value="<?= $k ?>" <?= $f['anomalie'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
+      <?php foreach (fin_anomalies() as $k => $l): ?><option value="<?= $k ?>" <?= $f['anomalie'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
       <option value="bon" <?= $f['anomalie'] === 'bon' ? 'selected' : '' ?>>Payés par bon</option>
+      <option value="sans_chrono" <?= $f['anomalie'] === 'sans_chrono' ? 'selected' : '' ?>>Sans chrono CIL</option>
     </select></div>
-  <div class="fin-fg"><label for="f-q">VIN, chrono, NSIIV, immat.</label><input type="search" id="f-q" name="q" value="<?= h($f['q']) ?>" placeholder="Rechercher" style="width:180px"></div>
+  <div class="fin-fg"><label for="f-q">VIN, chrono, NSIIV, immat., n° bon</label><input type="search" id="f-q" name="q" value="<?= h($f['q']) ?>" placeholder="Rechercher" style="width:180px"></div>
   <button type="submit" class="btn btn-primary">Filtrer</button>
   <a href="dossiers.php<?= $vue === 'tableau' ? '?vue=tableau' : '' ?>" class="btn btn-secondary">Réinitialiser</a>
 </form>
@@ -278,6 +289,7 @@ include __DIR__ . '/../../templates/header.php';
 <?php if ($vue === 'synthese'): ?>
 <div class="fin-flux" aria-label="Dossiers par étape">
   <?php $i = 0; foreach ([
+      'bon'        => ['Bons de commande, dossier pas encore ouvert', fin_fcfa($kpi['n_etape_bon'] ?? 0)],
       'ouvert'     => ['Payés chez CIL, pas encore reçus', fin_fcfa($kpi['n_ouvert'] ?? 0)],
       'recu'       => ['Reçus chez EMUCI, pas encore posés', fin_fcfa($kpi['n_recu'] ?? 0)],
       'reconcilie' => ['Réconciliés, pas encore posés', fin_fcfa($kpi['n_reconcilie'] ?? 0)],
@@ -321,7 +333,7 @@ include __DIR__ . '/../../templates/header.php';
 
 <div class="fin-ttl">Les exceptions</div>
 <div class="fin-grid">
-  <?php foreach (FIN_ANOMALIES as $k => $l): $n = (int)($kpi[$k] ?? 0); ?>
+  <?php foreach (fin_anomalies() as $k => $l): $n = (int)($kpi[$k] ?? 0); ?>
   <a class="fin-alerte <?= $n === 0 ? 'zero' : '' ?> <?= $f['anomalie'] === $k ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === $k ? '' : $k, 'page' => ''])) ?>">
     <div class="v"><?= fin_fcfa($n) ?></div>
     <div class="l"><?= h($l) ?><?= $k === 'a_ecart' && $n ? ' · ' . fin_fcfa($kpi['mt_ecart']) . ' FCFA' : '' ?></div>
@@ -330,6 +342,10 @@ include __DIR__ . '/../../templates/header.php';
   <a class="fin-alerte info <?= $f['anomalie'] === 'bon' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'bon' ? '' : 'bon', 'page' => ''])) ?>">
     <div class="v"><?= fin_fcfa($kpi['n_bon'] ?? 0) ?></div>
     <div class="l">Payés par bon (réconciliés à 0)</div>
+  </a>
+  <a class="fin-alerte info <?= $f['anomalie'] === 'sans_chrono' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'sans_chrono' ? '' : 'sans_chrono', 'page' => ''])) ?>">
+    <div class="v"><?= fin_fcfa($kpi['n_sans_chrono'] ?? 0) ?></div>
+    <div class="l">Sans chrono CIL (Reimmat : NSIIV)</div>
   </a>
 </div>
 
@@ -362,18 +378,18 @@ include __DIR__ . '/../../templates/header.php';
       <?php endif; ?>
     </div>
   </div>
-  <?php if ($vue === 'tableau'): $tdb = fin_tableau_colonnes(); ?>
+  <?php if ($vue === 'tableau'): $tdb = fin_tableau_colonnes_ecran(); ?>
   <div class="fin-tdb-wrap">
   <table class="fin-tdb">
     <thead>
       <tr>
         <?php foreach ($tdb as $g): $vert = !empty($g[2]); ?>
-        <th class="g-deb <?= $vert ? 'vert' : '' ?>" <?= $vert ? 'rowspan="2"' : 'colspan="' . count($g[1]) . '"' ?> scope="<?= $vert ? 'col' : 'colgroup' ?>"><?= h($g[0]) ?></th>
+        <th class="g-deb <?= $vert ? 'vert' : '' ?><?= !empty($g[3]) ? ' fige fige-g' : '' ?>" <?= $vert ? 'rowspan="2"' : 'colspan="' . count($g[1]) . '"' ?> scope="<?= $vert ? 'col' : 'colgroup' ?>"><?= h($g[0]) ?></th>
         <?php endforeach; ?>
       </tr>
       <tr>
         <?php foreach ($tdb as $g): if (!empty($g[2])) continue; foreach ($g[1] as $i => $c): ?>
-        <th class="<?= $i === 0 ? 'g-deb' : '' ?>" scope="col"><?= h($c[0]) ?></th>
+        <th class="<?= $i === 0 ? 'g-deb' : '' ?><?= !empty($g[3]) ? ' fige fige-' . ($i + 1) : '' ?>" scope="col"><?= h($c[0]) ?></th>
         <?php endforeach; endforeach; ?>
       </tr>
     </thead>
@@ -385,8 +401,9 @@ include __DIR__ . '/../../templates/header.php';
       <tr class="clic" data-cle="<?= h($l['cle']) ?>" tabindex="0">
         <?php foreach ($tdb as $g): foreach ($g[1] as $i => $c):
             $v = fin_colonne_valeur($c, $l);
-            $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Immatriculation', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')); ?>
-        <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?>><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?></td>
+            $cl = trim(($i === 0 ? 'g-deb ' : '') . ($v === null || $v === '' ? 'vide' : ($c[2] === 'num' ? 'num' : '')) . (in_array($c[0], ['Chrono', 'VIN', 'VIN réconcilié', 'Immatriculation', 'Plaque avant', 'Plaque arrière'], true) ? ' fin-mono' : '')
+                . (!empty($g[3]) ? ' fige fige-' . ($i + 1) : '')); ?>
+        <td<?= $cl !== '' ? ' class="' . $cl . '"' : '' ?><?= !empty($g[3]) && $v !== null && $v !== '' ? ' title="' . h($v) . '"' : '' ?>><?= $v === null || $v === '' ? '—' : ($c[2] === 'date' ? fmt_date($v) : ($c[2] === 'num' ? fin_fcfa($v) : h($v))) ?></td>
         <?php endforeach; endforeach; ?>
       </tr>
     <?php endforeach; ?>
@@ -421,7 +438,7 @@ include __DIR__ . '/../../templates/header.php';
           <?= $l['ecart'] !== null && (float)$l['ecart'] != 0 ? ((float)$l['ecart'] > 0 ? '+' : '') . fin_fcfa($l['ecart']) : '—' ?></td>
         <td><span class="fin-pill <?= h($l['etape'] ?? '') ?>"><?= h(FIN_ETAPES[$l['etape']] ?? '—') ?></span>
           <?php if ($l['paye_par_bon']): ?><span class="fin-pill bon">Bon</span><?php endif; ?>
-          <?php foreach (FIN_ANOMALIES as $k => $al): if ($l[$k]): ?><span class="fin-pill alerte"><?= h($al) ?></span><?php endif; endforeach; ?>
+          <?php foreach (fin_anomalies() as $k => $al): if ($l[$k]): ?><span class="fin-pill alerte"><?= h($al) ?></span><?php endif; endforeach; ?>
         </td>
       </tr>
     <?php endforeach; ?>
@@ -447,7 +464,7 @@ include __DIR__ . '/../../templates/header.php';
 
 <script>
 const FIN_PEUT_IMPORTER = <?= $peut_importer ? 'true' : 'false' ?>;
-const FIN_ANOMALIES = <?= json_encode(FIN_ANOMALIES, JSON_UNESCAPED_UNICODE) ?>;
+const FIN_ANOMALIES = <?= json_encode(fin_anomalies(), JSON_UNESCAPED_UNICODE) ?>;
 const FIN_SOURCES = <?= json_encode(FIN_SOURCES, JSON_UNESCAPED_UNICODE) ?>;
 const finEsc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const finNb = n => (n === null || n === undefined || n === '') ? '—' : Number(n).toLocaleString('fr-FR', {maximumFractionDigits: 0});
@@ -504,6 +521,7 @@ function finRendre(d) {
         + (s.variable ? (d.montant_variable !== null ? finNb(d.montant_variable) : 'variable') : (s.montant_ttc !== null ? finNb(s.montant_ttc) : 'prix manquant'))).join(' · ')}</div>`) : '')
     +kv('Réconcilié (X3)', finNb(d.montant_reconcilie)) + kv('Écart', ecart)
     + kv('HT / TTC (X3)', finNb(d.montant_ht) + ' / ' + finNb(d.montant_ttc)) + kv('N° facture', finEsc(d.n_facture)) + kv('Caisse', finEsc(d.caisse_statut))
+    + kv('Bon de commande', d.n_bon ? finEsc(d.n_bon) + `<div class="fin-sub">${[d.date_bon && 'du ' + finDate(d.date_bon), d.montant_bon != null && finNb(d.montant_bon) + ' FCFA'].filter(Boolean).join(' · ')}</div>` : '—')
     + '</div>';
   // Seuls les dossiers CIL existent dans l'API (DGTTC et FDS portent un N° CIL sans y figurer).
   if (FIN_PEUT_IMPORTER && d.chrono && d.canal === 'CIL') {
