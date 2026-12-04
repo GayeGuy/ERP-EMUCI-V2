@@ -816,6 +816,21 @@ function fin_consolider(): array {
                 . ($opto ? "
                 UNION ALL SELECT 'N:' || numero_dossier, upper(trim(vin)), 7 FROM import_optoplate
                           WHERE numero_dossier IS NOT NULL AND COALESCE(trim(vin), '') <> ''" : '') . "
+                -- Plaque (n° de consommable) ou immatriculation → VIN, s'ils ne
+                -- désignent qu'un seul véhicule : rattache au dossier posé les lignes
+                -- OptoPlate connues seulement par un NSIIV sans correspondance.
+                UNION ALL SELECT k, MIN(vin), 8 FROM (
+                    SELECT 'P:' || upper(trim(num_consommable)) AS k, vin FROM fin_src_pose
+                     WHERE vin IS NOT NULL AND COALESCE(trim(num_consommable), '') <> ''
+                    UNION ALL SELECT 'I:' || immat, vin FROM fin_src_pose WHERE vin IS NOT NULL AND immat IS NOT NULL
+                    UNION ALL SELECT 'I:' || immat, vin FROM fin_src_cgi WHERE vin IS NOT NULL AND immat IS NOT NULL
+                    UNION ALL SELECT 'I:' || immat, vin FROM fin_src_brique WHERE vin IS NOT NULL AND immat IS NOT NULL"
+                    . ($opto ? "
+                    UNION ALL SELECT 'P:' || upper(trim(num_consommable)), upper(trim(vin)) FROM import_optoplate
+                     WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(num_consommable), '') <> ''
+                    UNION ALL SELECT 'I:' || upper(trim(immatriculation)), upper(trim(vin)) FROM import_optoplate
+                     WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(immatriculation), '') <> ''" : '') . "
+                ) pi GROUP BY k HAVING COUNT(DISTINCT vin) = 1
             ) m ORDER BY k, prio");
         db_query("CREATE INDEX ON fin_t_map (k)");
 
@@ -853,11 +868,16 @@ function fin_consolider(): array {
                    MAX(immat) AS immat, MAX(nsiiv) AS nsiiv,
                    (array_agg(site ORDER BY date_installation DESC NULLS LAST) FILTER (WHERE COALESCE(site, '') <> ''))[1] AS site_pose
             FROM (
-                SELECT " . $cle('s', false, true) . " AS cle, s.date_installation, s.position, s.num_consommable, s.immat, s.nsiiv, s.site
+                SELECT COALESCE(s.vin, (SELECT vin FROM fin_t_map WHERE k = 'N:' || s.nsiiv),
+                                (SELECT vin FROM fin_t_map WHERE k = 'P:' || upper(trim(s.num_consommable))),
+                                (SELECT vin FROM fin_t_map WHERE k = 'I:' || s.immat), '#' || s.nsiiv) AS cle,
+                       s.date_installation, s.position, s.num_consommable, s.immat, s.nsiiv, s.site
                 FROM fin_src_pose s WHERE COALESCE(s.statut_plaque, 'in_use') = 'in_use'"
                 . ($opto ? "
                 UNION ALL
-                SELECT COALESCE(NULLIF(upper(trim(o.vin)), ''), (SELECT vin FROM fin_t_map WHERE k = 'N:' || o.numero_dossier), '#' || o.numero_dossier),
+                SELECT COALESCE(NULLIF(upper(trim(o.vin)), ''), (SELECT vin FROM fin_t_map WHERE k = 'N:' || o.numero_dossier),
+                                (SELECT vin FROM fin_t_map WHERE k = 'P:' || upper(trim(o.num_consommable))),
+                                (SELECT vin FROM fin_t_map WHERE k = 'I:' || upper(trim(o.immatriculation))), '#' || o.numero_dossier),
                        o.date_installation, lower(o.position), o.num_consommable, upper(o.immatriculation), o.numero_dossier, o.site_nom_emuci
                 FROM import_optoplate o WHERE o.statut_plaque = 'in_use'" : '') . "
             ) p WHERE cle IS NOT NULL AND cle <> '#' GROUP BY cle");
