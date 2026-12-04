@@ -187,8 +187,9 @@ include __DIR__ . '/../../templates/header.php';
         <td><?= number_format((int)$j['nb_ajoutees'], 0, ',', ' ') ?></td>
         <td><?= number_format((int)$j['nb_maj'], 0, ',', ' ') ?></td>
         <td><?= number_format((int)$j['nb_inchangees'], 0, ',', ' ') ?></td>
-        <td><?php if ((int)$j['nb_rejetees']): ?><details><summary><?= (int)$j['nb_rejetees'] ?></summary>
-              <div class="fin-sub" style="white-space:pre-line"><?= h((string)$j['details']) ?></div></details><?php else: ?>0<?php endif; ?></td>
+        <?php // Détails : lignes rejetées, et lignes importées « à vérifier » (bons concessionnaire). ?>
+        <td><?php if (trim((string)$j['details']) !== ''): ?><details><summary><?= (int)$j['nb_rejetees'] ?><?= str_contains((string)$j['details'], 'À vérifier') ? ' · à vérifier' : '' ?></summary>
+              <div class="fin-sub" style="white-space:pre-line"><?= h((string)$j['details']) ?></div></details><?php else: ?><?= (int)$j['nb_rejetees'] ?><?php endif; ?></td>
         <td><?= h(trim((string)$j['par']) ?: 'Automatique') ?></td>
       </tr>
     <?php endforeach; ?>

@@ -158,7 +158,6 @@ function fin_module_pret(): bool {
     return $ok;
 }
 
-// Services et formules installés (migration finance 02) ?
 // Date d'immatriculation (migration_finance_03) : absente tant que la
 // migration n'est pas passée, le suivi se calcule alors sans elle.
 function fin_date_immat_pret(): bool {
@@ -171,6 +170,7 @@ function fin_date_immat_pret(): bool {
     return $ok;
 }
 
+// Services et formules installés (migration finance 02) ?
 function fin_services_pret(): bool {
     static $ok = null;
     if ($ok === null) {
@@ -538,12 +538,12 @@ function fin_map_api_cil(array $x): array {
     ], null];
 }
 
-// Deux lignes du même dossier dans un fichier : les valeurs renseignées de la
-// seconde complètent la première.
 // Annexe de facturation d'un concessionnaire. Saisie à la main : une date du
 // bon postérieure à la réception (jour et mois inversés : 11/12 pour 12/10)
 // est corrigée si l'inversion la rend plausible ; une date illisible est
-// laissée vide. Les deux sont signalées (clé _alerte) sans rejeter la ligne.
+// laissée vide ; une date au 1er janvier ou plus de 6 mois avant la réception
+// (valeur par défaut probable) est gardée. Toutes sont signalées (clé
+// _alerte) sans rejeter la ligne.
 function fin_map_bons(array $v): array {
     $vin = fin_vin($v['numerochassis'] ?? null);
     if (!$vin) return [null, 'N° de châssis manquant'];
@@ -563,6 +563,10 @@ function fin_map_bons(array $v): array {
         } else {
             $alerte = 'date du bon ' . $fr($date) . ' postérieure à la réception' . ($recu ? ' (' . $fr($recu) . ')' : '');
         }
+    } elseif ($date !== null && (substr($date, 5) === '01-01'
+                                 || ($recu !== null && $date < date('Y-m-d', strtotime("$recu -6 months"))))) {
+        $alerte = 'date du bon ' . $fr($date) . (substr($date, 5) === '01-01' ? ', un 1er janvier' : ', plus de 6 mois avant la réception')
+                . ($recu ? ' (reçu le ' . $fr($recu) . ')' : '') . ' : probablement une valeur par défaut';
     }
     $l = [
         'vin'             => $vin,
@@ -585,6 +589,8 @@ function fin_map_bons(array $v): array {
     return [$l, null];
 }
 
+// Deux lignes du même dossier dans un fichier : les valeurs renseignées de la
+// seconde complètent la première.
 function fin_fusion(array $a, array $b): array {
     foreach ($b as $k => $v) if ($v !== null && $v !== '') $a[$k] = $v;
     return $a;
@@ -948,7 +954,7 @@ function fin_consolider(): array {
                 -- chrono, inconnu de CIL, de la réception et de la pose) : étape à part,
                 -- encaissé ou non. Sinon, dossier connu seulement de la Caisse : reçu.
                 CASE WHEN z.est_pose THEN 'pose'
-                     WHEN (COALESCE(z.n_bon, '') <> '' OR COALESCE(z.caisse_statut, '') = 'FACTURE_BON')
+                     WHEN (z.bon_annexe OR COALESCE(z.n_bon, '') <> '' OR COALESCE(z.caisse_statut, '') = 'FACTURE_BON')
                           AND z.chrono IS NULL AND NOT z.est_ouvert AND NOT z.est_recu THEN 'bon'
                      WHEN z.est_reconcilie THEN 'reconcilie' WHEN z.est_ouvert AND NOT z.est_recu THEN 'ouvert' ELSE 'recu' END,
                 z.est_ouvert AND NOT z.est_recu AND NOT z.est_pose
@@ -1018,6 +1024,7 @@ function fin_consolider(): array {
                         COALESCE(c.date_encaissement::date, x.reconcilie_le) AS date_reconciliation,
                         c.statut AS caisse_statut, COALESCE(bo.n_bon, c.n_bon) AS n_bon, c.date_creation AS date_caisse,
                         bo.date_bon, bo.montant AS montant_bon, bo.date_reception AS date_reception_bon,   -- annexe concessionnaire
+                        (bo.cle IS NOT NULL) AS bon_annexe,
                         p.date_installation,                              -- OptoPlate
                         COALESCE(x.date_pose, p.date_installation::date) AS date_pose,   -- X3, sinon OptoPlate
                         COALESCE(p.avant, x.serie1) AS plaque_avant,
@@ -1159,7 +1166,8 @@ function fin_couverture(): array {
         'caisse'    => ['fin_src_caisse', 'date_creation'],
         'optoplate' => ['fin_src_pose', 'date_installation'],
     ];
-    if (fin_bons_pret()) $defs['bons'] = ['fin_src_bons', 'date_bon'];
+    // Date de réception : la date du bon, saisie à la main, peut être fausse.
+    if (fin_bons_pret()) $defs['bons'] = ['fin_src_bons', 'date_reception'];
     foreach ($defs as $src => [$t, $c]) {
         $l = db_fetch_one("SELECT COUNT(*) AS n, MIN($c)::date AS du, MAX($c)::date AS au FROM $t");
         $l['dernier'] = db_fetch_value("SELECT MAX(cree_le) FROM fin_imports WHERE source = ?", [$src]);

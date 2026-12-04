@@ -89,8 +89,11 @@ $f = [
 ];
 // Une recherche par VIN, chrono ou NSIIV porte sur toutes les dates : le
 // formulaire renvoie toujours la période affichée, qui cacherait un dossier
-// ancien.
-if ($f['q'] !== '') { $f['du'] = ''; $f['au'] = ''; }
+// ancien. De même la liste des dossiers sans chrono, à traiter quelle que
+// soit leur date (bons pas encore ouverts…). La période reste dans le
+// formulaire et les liens : retirer le filtre la retrouve.
+$toutes_dates = $f['q'] !== '' || $f['anomalie'] === 'sans_chrono';
+$f_sql = $toutes_dates ? ['du' => '', 'au' => ''] + $f : $f;
 // Onglets : « Synthèse » (étapes, montants, exceptions) et « Tableau de bord »
 // (les dossiers présentés comme le tableau de bord de la Finance). Mêmes filtres.
 $vue = ($_GET['vue'] ?? '') === 'tableau' ? 'tableau' : 'synthese';
@@ -99,7 +102,7 @@ $vue = ($_GET['vue'] ?? '') === 'tableau' ? 'tableau' : 'synthese';
 if (($_GET['export'] ?? '') === 'xlsx') {
     if (!$pret || !$peut_exporter) { http_response_code(403); include __DIR__ . '/../../templates/403.php'; exit; }
     session_write_close();
-    [$where, $params] = fin_filtres_sql($f);
+    [$where, $params] = fin_filtres_sql($f_sql);
     try {
         [$fichier, $nb] = fin_exporter_xlsx($where, $params, $vue === 'tableau' ? fin_tableau_colonnes() : null);
     } catch (Throwable $e) {
@@ -107,7 +110,7 @@ if (($_GET['export'] ?? '') === 'xlsx') {
         exit('Export impossible : ' . h($e->getMessage()));
     }
     audit_log((int)$user['id'], 'EXPORT', 'finance_dossiers', null, "Export Excel des dossiers : $nb dossier(s)");
-    $nom = ($vue === 'tableau' ? 'tableau_de_bord_' : 'suivi_dossiers_') . ($f['du'] ?: 'debut') . '_' . ($f['au'] ?: date('Y-m-d')) . '.xlsx';
+    $nom = ($vue === 'tableau' ? 'tableau_de_bord_' : 'suivi_dossiers_') . ($f_sql['du'] ?: 'debut') . '_' . ($f_sql['au'] ?: date('Y-m-d')) . '.xlsx';
     header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     header('Content-Disposition: attachment; filename="' . $nom . '"');
     header('Content-Length: ' . filesize($fichier));
@@ -122,8 +125,11 @@ $page = max(1, (int)($_GET['page'] ?? 1));
 $kpi = $lignes = $couverture = $genres = [];
 $total = 0;
 if ($pret) {
-    [$where, $params] = fin_filtres_sql($f);
+    [$where, $params] = fin_filtres_sql($f_sql);
     $kpi   = fin_kpis($where, $params);
+    // Carte « Sans chrono CIL » : comptée comme sa liste, toutes dates.
+    [$w_sc, $p_sc] = fin_filtres_sql(['du' => '', 'au' => ''] + $f);
+    $kpi['n_sans_chrono'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND chrono IS NULL", $p_sc);
     $total = (int)($kpi['total'] ?? 0);
     $lignes = db_fetch_all(
         "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
@@ -345,7 +351,7 @@ include __DIR__ . '/../../templates/header.php';
   </a>
   <a class="fin-alerte info <?= $f['anomalie'] === 'sans_chrono' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'sans_chrono' ? '' : 'sans_chrono', 'page' => ''])) ?>">
     <div class="v"><?= fin_fcfa($kpi['n_sans_chrono'] ?? 0) ?></div>
-    <div class="l">Sans chrono CIL (Reimmat : NSIIV)</div>
+    <div class="l">Sans chrono CIL, toutes dates (Reimmat : NSIIV)</div>
   </a>
 </div>
 
@@ -370,7 +376,7 @@ include __DIR__ . '/../../templates/header.php';
   <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
     <div style="font-weight:800;color:var(--navy)">Dossiers <span class="fin-sub">(<?= fin_fcfa($total) ?>)</span></div>
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <div class="fin-sub">Date de référence : réception, sinon paiement CIL, sinon pose</div>
+      <div class="fin-sub"><?= $toutes_dates ? 'Toutes dates (période ignorée)' : 'Date de référence : réception, sinon paiement CIL, sinon pose' ?></div>
       <?php if ($peut_exporter && $total): ?>
       <a class="btn btn-secondary btn-sm" href="<?= h($lien(['export' => 'xlsx', 'page' => ''])) ?>"
          onclick="toast('Préparation de l\'export (<?= fin_fcfa($total) ?> dossiers)…', 'info')">
