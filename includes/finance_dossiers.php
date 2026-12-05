@@ -1054,8 +1054,15 @@ function fin_consolider(): array {
         // Sources qui ouvrent un dossier : API CIL, Brique, CGI.
         db_query("CREATE TEMP TABLE fin_t_kcil ON COMMIT DROP AS
             SELECT COALESCE(" . $ch('s.chrono') . ", s.vin) AS cle, s.* FROM fin_src_cil s");
+        // Demande CGI supprimée (puis souvent ressaisie, VIN corrigé, sous un
+        // nouveau NSIIV) : la ligne Brique de l'ancien NSIIV est périmée, son
+        // VIN n'est pas retenu.
+        db_query("CREATE TEMP TABLE fin_t_nsup ON COMMIT DROP AS
+            SELECT nsiiv FROM fin_src_cgi WHERE nsiiv IS NOT NULL GROUP BY nsiiv HAVING bool_and(supprime)");
+        db_query("CREATE INDEX ON fin_t_nsup (nsiiv)");
         db_query("CREATE TEMP TABLE fin_t_kbri ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_brique s");
+            SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle,
+                   EXISTS (SELECT 1 FROM fin_t_nsup n WHERE n.nsiiv = s.nsiiv) AS perime, s.* FROM fin_src_brique s");
         db_query("CREATE TEMP TABLE fin_t_kcgi ON COMMIT DROP AS
             SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_cgi s WHERE NOT s.supprime");
         // VIN → dossier, pour les lignes qui n'ont que le VIN : le dossier le
@@ -1123,7 +1130,7 @@ function fin_consolider(): array {
         db_query("CREATE TEMP TABLE fin_t_bri ON COMMIT DROP AS
             SELECT DISTINCT ON (cle) * FROM (
                 SELECT y.*, MIN(y.date_creation) OVER (PARTITION BY y.cle) AS premiere_creation FROM fin_t_kbri y WHERE y.cle IS NOT NULL) x
-            ORDER BY cle, date_maj DESC NULLS LAST, id_brique DESC");
+            ORDER BY cle, perime, date_maj DESC NULLS LAST, id_brique DESC");
         db_query("CREATE TEMP TABLE fin_t_cgi ON COMMIT DROP AS
             SELECT DISTINCT ON (cle) * FROM fin_t_kcgi WHERE cle IS NOT NULL ORDER BY cle, date_creation DESC NULLS LAST");
         db_query("CREATE TEMP TABLE fin_t_x3 ON COMMIT DROP AS
@@ -1315,8 +1322,9 @@ function fin_consolider(): array {
                             THEN COALESCE(b.montant_dossier, 0) + COALESCE(b.montant_caisse, 0) END AS montant_paye
                 FROM (
                     SELECT k.cle,
-                        -- VIN : celui de la source la plus sûre (CIL, Brique, CGI, Caisse, X3).
-                        COALESCE(a.vin, r.vin, g.vin, c.vin, x.vin, p.vin, bo.vin, pa.vin) AS vin,
+                        -- VIN : celui de la source la plus sûre (CIL, Brique, CGI, Caisse, X3) ;
+                        -- Brique périmée (demande CGI supprimée) en dernier.
+                        COALESCE(a.vin, CASE WHEN NOT r.perime THEN r.vin END, g.vin, c.vin, x.vin, p.vin, bo.vin, pa.vin, r.vin) AS vin,
                         COALESCE(" . implode(', ', array_map($ch, ['a.chrono', 'r.chrono', 'g.chrono', 'x.chrono', 'c.chrono', 'pa.chrono'])) . ") AS chrono,
                         COALESCE(g.nsiiv, r.nsiiv, x.nsiiv, p.nsiiv) AS nsiiv,
                         COALESCE(g.immat, r.immat, p.immat) AS immat,
@@ -1406,7 +1414,7 @@ function fin_consolider(): array {
             db_query("UPDATE fin_t_new n SET vins_autres = v.autres, a_vin_divergent = true
                 FROM (SELECT l.cle, left(string_agg(DISTINCT l.src || ' : ' || l.vin, ' ; '), 300) AS autres
                       FROM (SELECT cle, 'API CIL' AS src, vin FROM fin_t_kcil
-                            UNION ALL SELECT cle, 'Brique', vin FROM fin_t_kbri
+                            UNION ALL SELECT cle, 'Brique', vin FROM fin_t_kbri WHERE NOT perime
                             UNION ALL SELECT cle, 'CGI', vin FROM fin_t_kcgi
                             UNION ALL SELECT cle, 'X3', vin FROM fin_t_kx3
                             UNION ALL SELECT cle, 'Caisse', vin FROM fin_t_kcai
