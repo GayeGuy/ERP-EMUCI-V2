@@ -61,7 +61,7 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
             json_response(false, $e->getMessage());
         }
         audit_log((int)$user['id'], 'UPDATE', 'finance_dossiers', null, 'Dossier actualisé depuis l\'API CIL : ' . $d['chrono']);
-        $nouv = fin_dossier_detail($l['vin'] ?: (string)$_POST['cle']) ?? fin_dossier_detail((string)$_POST['cle']);
+        $nouv = fin_dossier_detail((string)$_POST['cle']) ?? fin_dossier_detail((string)$l['chrono']);
         json_response(true, 'Dossier actualisé depuis l\'API CIL.', $nouv);
     }
 
@@ -539,8 +539,9 @@ function finOuvrir(cle) {
 }
 
 function finRendre(d) {
-  document.getElementById('fin-modal-titre').textContent = d.vin ? 'VIN ' + d.vin : 'Dossier ' + (d.chrono || d.nsiiv || '');
-  document.getElementById('fin-modal-ids').textContent = [d.chrono && 'Chrono ' + d.chrono, d.nsiiv && 'NSIIV ' + d.nsiiv, d.immat && 'Immat. ' + d.immat].filter(Boolean).join(' · ');
+  // Un dossier = une demande : identifié par son chrono (sinon NSIIV, sinon VIN).
+  document.getElementById('fin-modal-titre').textContent = d.chrono ? 'Chrono ' + d.chrono : (d.nsiiv ? 'NSIIV ' + d.nsiiv : 'VIN ' + (d.vin || ''));
+  document.getElementById('fin-modal-ids').textContent = [d.vin && 'VIN ' + d.vin, d.chrono && d.nsiiv && 'NSIIV ' + d.nsiiv, d.immat && 'Immat. ' + d.immat].filter(Boolean).join(' · ');
   const etapes = [
     ['Payé chez CIL', d.date_paiement, d.date_ouverture ? 'ouvert le ' + finDate(d.date_ouverture) : ''],
     ['Reçu chez EMUCI', d.date_reception, d.statut_brique || ''],
@@ -554,6 +555,7 @@ function finRendre(d) {
   const ecart = d.ecart !== null && Number(d.ecart) !== 0 ? `<span class="${Number(d.ecart) < 0 ? 'fin-ecart-neg' : 'fin-ecart-pos'}">${Number(d.ecart) > 0 ? '+' : ''}${finNb(d.ecart)}</span>` : '—';
   let html = `<div class="fin-timeline">${tl}</div>`;
   if (anomalies || d.paye_par_bon) html += `<div style="margin-bottom:12px">${anomalies}${d.paye_par_bon ? '<span class="fin-pill bon">Payé par bon</span>' : ''}</div>`;
+  if (d.vins_autres) html += `<div class="fin-sub" style="margin:-4px 0 12px">VIN retenu : <strong>${finEsc(d.vin)}</strong>. Autre VIN saisi pour ce chrono, à corriger dans la source : ${finEsc(d.vins_autres)}.</div>`;
   html += '<div class="fin-kv">'
     + kv('Canal', finEsc(d.canal_libelle)) + kv('Type de dossier', finEsc(d.type_dossier)) + kv('Type CIL', finEsc(d.type_dossier_cil))
     + kv('Genre', finEsc(d.categorie)) + kv('Client', finEsc(d.client)) + kv('Centre', finEsc(d.centre)) + kv('Site', d.site_nom ? finEsc(d.site_nom) + `<div class="fin-sub">${finEsc(d.site)}</div>` : finEsc(d.site))
