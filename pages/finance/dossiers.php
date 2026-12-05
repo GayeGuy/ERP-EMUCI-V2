@@ -169,6 +169,11 @@ function fin_jours($n): string { return $n === null || $n === '' ? '—' : numbe
 include __DIR__ . '/../../templates/header.php';
 ?>
 <style>
+.fin-vins{margin:-4px 0 14px;display:grid;gap:4px;font-size:13px;color:#475569}
+.fin-vin{font-family:ui-monospace,Consolas,monospace;font-size:14px;letter-spacing:.05em;color:var(--navy);font-weight:600}
+.fin-vin .ok,.fin-vin .ko{font-weight:800;border-radius:3px;padding:0 2px;border-bottom:2px solid}
+.fin-vin .ok{background:#dcfce7;color:#14532d}
+.fin-vin .ko{background:#fee2e2;color:#991b1b}
 .fin-toolbar{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:18px}
 .fin-fg label{display:block;font-size:12px;font-weight:700;color:#374151;margin-bottom:5px}
 .fin-fg select,.fin-fg input{padding:9px 12px;border:1.5px solid var(--border);border-radius:9px;font-size:13px;font-family:inherit;background:white}
@@ -511,6 +516,26 @@ const FIN_PEUT_MODIFIER = <?= $peut_modifier ? 'true' : 'false' ?>;
 const FIN_DECISIONS_TP = <?= json_encode(FIN_DECISIONS_TROP_PERCU, JSON_UNESCAPED_UNICODE) ?>;
 const FIN_ANOMALIES = <?= json_encode(fin_anomalies(), JSON_UNESCAPED_UNICODE) ?>;
 const FIN_SOURCES = <?= json_encode(FIN_SOURCES, JSON_UNESCAPED_UNICODE) ?>;
+// Plus longue sous-suite commune : marque les caractères propres à chaque VIN.
+function finVinDiff(a, b) {
+  const n = a.length, m = b.length, t = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    t[i][j] = a[i] === b[j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
+  const ma = new Array(n).fill(true), mb = new Array(m).fill(true);
+  if (t[0][0] < Math.min(n, m) / 2) return [ma, mb];   // VIN sans rapport : tout est différent
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    if (a[i] === b[j]) { ma[i++] = false; mb[j++] = false; } else if (t[i + 1][j] >= t[i][j + 1]) i++; else j++;
+  }
+  return [ma, mb];
+}
+function finVinHtml(v, marques, cls) {
+  let h = '';
+  for (let i = 0; i < v.length; ) {
+    let k = i; while (k < v.length && marques[k] === marques[i]) k++;
+    const morceau = finEsc(v.slice(i, k)); h += marques[i] ? `<span class="${cls}">${morceau}</span>` : morceau; i = k;
+  }
+  return h;
+}
 const finEsc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const finNb = n => (n === null || n === undefined || n === '') ? '—' : Number(n).toLocaleString('fr-FR', {maximumFractionDigits: 0});
 const finDate = d => d ? String(d).slice(0, 10).split('-').reverse().join('/') : '—';
@@ -555,7 +580,16 @@ function finRendre(d) {
   const ecart = d.ecart !== null && Number(d.ecart) !== 0 ? `<span class="${Number(d.ecart) < 0 ? 'fin-ecart-neg' : 'fin-ecart-pos'}">${Number(d.ecart) > 0 ? '+' : ''}${finNb(d.ecart)}</span>` : '—';
   let html = `<div class="fin-timeline">${tl}</div>`;
   if (anomalies || d.paye_par_bon) html += `<div style="margin-bottom:12px">${anomalies}${d.paye_par_bon ? '<span class="fin-pill bon">Payé par bon</span>' : ''}</div>`;
-  if (d.vins_autres) html += `<div class="fin-sub" style="margin:-4px 0 12px">VIN retenu : <strong>${finEsc(d.vin)}</strong>. Autre VIN saisi pour ce chrono, à corriger dans la source : ${finEsc(d.vins_autres)}.</div>`;
+  if (d.vins_autres) {
+    // Caractères qui diffèrent : en vert dans le VIN retenu, en rouge dans
+    // l'autre VIN (hors plus longue sous-suite commune).
+    const autres = String(d.vins_autres).split(' ; ').map(x => { const i = x.indexOf(' : '); return i < 0 ? ['', x] : [x.slice(0, i), x.slice(i + 3)]; });
+    const retenu = String(d.vin || ''), marqueR = new Array(retenu.length).fill(false);
+    const lignes = autres.map(([src, v]) => { const [mR, mV] = finVinDiff(retenu, v); mR.forEach((m, i) => { if (m) marqueR[i] = true; });
+      return `<div>${finEsc(src)} : <span class="fin-vin">${finVinHtml(v, mV, 'ko')}</span></div>`; }).join('');
+    html += `<div class="fin-vins"><div>VIN retenu : <span class="fin-vin">${finVinHtml(retenu, marqueR, 'ok')}</span></div>
+      <div>Autre VIN saisi pour ce chrono, à corriger dans la source :</div>${lignes}</div>`;
+  }
   html += '<div class="fin-kv">'
     + kv('Canal', finEsc(d.canal_libelle)) + kv('Type de dossier', finEsc(d.type_dossier)) + kv('Type CIL', finEsc(d.type_dossier_cil))
     + kv('Genre', finEsc(d.categorie)) + kv('Client', finEsc(d.client)) + kv('Centre', finEsc(d.centre)) + kv('Site', d.site_nom ? finEsc(d.site_nom) + `<div class="fin-sub">${finEsc(d.site)}</div>` : finEsc(d.site))
