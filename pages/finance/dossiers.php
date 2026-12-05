@@ -98,6 +98,7 @@ $f = [
     'genre'    => trim($_GET['genre'] ?? ''),
     'etape'    => trim($_GET['etape'] ?? ''),
     'anomalie' => trim($_GET['anomalie'] ?? ''),
+    'caisse'   => isset(FIN_SITUATIONS_CAISSE[$_GET['caisse'] ?? '']) ? $_GET['caisse'] : '',
     'q'        => trim($_GET['q'] ?? ''),
 ];
 // Une recherche par VIN, chrono ou NSIIV porte sur toutes les dates : le
@@ -308,6 +309,12 @@ include __DIR__ . '/../../templates/header.php';
       <option value="bon" <?= $f['anomalie'] === 'bon' ? 'selected' : '' ?>>Payés par bon</option>
       <option value="sans_chrono" <?= $f['anomalie'] === 'sans_chrono' ? 'selected' : '' ?>>Sans chrono CIL</option>
     </select></div>
+  <?php if (fin_paiements_pret()): ?>
+  <div class="fin-fg"><label for="f-caisse">Caisse (BKE, KGO)</label>
+    <select id="f-caisse" name="caisse"><option value="">—</option>
+      <?php foreach (FIN_SITUATIONS_CAISSE as $k => $l): ?><option value="<?= $k ?>" <?= $f['caisse'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
+    </select></div>
+  <?php endif; ?>
   <div class="fin-fg"><label for="f-q">VIN, chrono, NSIIV, immat., n° bon</label><input type="search" id="f-q" name="q" value="<?= h($f['q']) ?>" placeholder="Rechercher" style="width:180px"></div>
   <button type="submit" class="btn btn-primary">Filtrer</button>
   <a href="dossiers.php<?= $vue === 'tableau' ? '?vue=tableau' : '' ?>" class="btn btn-secondary">Réinitialiser</a>

@@ -1423,6 +1423,7 @@ function fin_filtres_sql(array $f): array {
         elseif ($f['anomalie'] === 'sans_chrono') $w[] = 'chrono IS NULL';
         elseif ($f['anomalie'] === 'toutes')     $w[] = '(' . implode(' OR ', array_keys(fin_anomalies())) . ')';
     }
+    if (!empty($f['caisse']) && fin_paiements_pret() && ($c = fin_situation_caisse_sql($f['caisse']))) $w[] = $c;
     if (!empty($f['q'])) {
         $q = strtoupper(trim($f['q']));
         // N° de bon : zéros de tête ignorés (« 2256 » trouve « 0002256 »).
@@ -1894,6 +1895,31 @@ function fin_tableau_colonnes(): array {
             ['Date pose', 'date_pose', 'date', 12],
         ]],
     ];
+}
+
+/** Filtre « Caisse » : situations de paiement BKE / KGO, comme fin_reliquat(). */
+const FIN_SITUATIONS_CAISSE = [
+    'reste'         => 'Reste à payer (à payer ou reliquat dû)',
+    'a_payer'       => 'À payer',
+    'reliquat_du'   => 'Reliquat dû',
+    'reliquat_paye' => 'Reliquat payé',
+    'paye_caisse'   => 'Payé en caisse',
+    'caisse'        => 'Tout paiement en caisse',
+];
+
+/** Condition SQL d'une situation de FIN_SITUATIONS_CAISSE (mêmes règles que fin_reliquat()). */
+function fin_situation_caisse_sql(string $s): ?string {
+    $t = FIN_TOLERANCE_ECART;
+    $reste = "reste_a_payer > $t AND COALESCE(etape, '') <> 'pose'";
+    $solde = "reste_a_payer <= $t AND montant_caisse IS NOT NULL";
+    return [
+        'reste'         => "($reste)",
+        'a_payer'       => "($reste AND COALESCE(montant_paye, 0) <= 0)",
+        'reliquat_du'   => "($reste AND montant_paye > 0)",
+        'reliquat_paye' => "($solde AND montant_caisse + $t < montant_attendu)",
+        'paye_caisse'   => "($solde AND montant_caisse + $t >= montant_attendu)",
+        'caisse'        => "(reste_a_payer IS NOT NULL AND montant_caisse IS NOT NULL)",
+    ][$s] ?? null;
 }
 
 /**
