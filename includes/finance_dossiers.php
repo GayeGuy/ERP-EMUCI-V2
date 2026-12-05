@@ -111,6 +111,16 @@ function fin_categorie_sql(string $col): string {
 // Ce qui n'a pas entièrement la forme d'un chrono (courriel, nom de société,
 // « DGTTC-205-20576 », « ABJ25CN6360 CODE NSIIV ») donne NULL : la ligne se
 // rattache alors par son NSIIV ou son VIN.
+// Chrono servant de clé de dossier. Une référence DGTTC (« DGTTC-26-08855 »)
+// peut couvrir plusieurs véhicules : elle ne fait pas la clé, chaque
+// véhicule est un dossier identifié par son NSIIV.
+const FIN_CHRONO_PARTAGE_PREFIXE = 'DGTTC';
+function fin_chrono_partage(?string $chrono): bool {
+    return str_starts_with(strtoupper(ltrim((string)$chrono)), FIN_CHRONO_PARTAGE_PREFIXE);
+}
+function fin_chrono_cle_sql(string $e): string {
+    return "CASE WHEN upper(ltrim($e)) LIKE '" . FIN_CHRONO_PARTAGE_PREFIXE . "%' THEN NULL ELSE " . fin_chrono_sql($e) . " END";
+}
 function fin_chrono_sql(string $e): string {
     return "substring(regexp_replace(replace(upper($e), '/', '-'), '[^A-Z0-9-]', '', 'g')"
          . " FROM '^([A-Z]{2,6}-?[0-9]{2}-?[A-Z]{0,4}-?[0-9]{1,7}|[0-9]{5,8})$')";
@@ -118,7 +128,9 @@ function fin_chrono_sql(string $e): string {
 
 // VIN comparable d'une source à l'autre (sans tiret ni espace).
 function fin_vin_norm_sql(string $e): string {
-    return "regexp_replace(upper($e), '[^A-Z0-9]', '', 'g')";
+    // Zéros de tête ignorés : un import Excel les supprime des n° de châssis
+    // courts (« 038832 » lu « 38832 »).
+    return "ltrim(regexp_replace(upper($e), '[^A-Z0-9]', '', 'g'), '0')";
 }
 
 // Tarifs par catégorie (fin_tarifs.genre = AUTO / MOTO / SEMI ; les anciennes
@@ -1040,20 +1052,22 @@ function fin_consolider(): array {
         // véhicule ; un même véhicule revient sous un nouveau chrono à chaque
         // nouvelle demande (rachat, réimmatriculation…) : le VIN ne sert de clé
         // qu'aux lignes sans chrono ni NSIIV. Sans chrono, la clé est le NSIIV.
+        // Référence DGTTC (plusieurs véhicules) : pas une clé, voir fin_chrono_cle_sql.
         $ch = fn(string $e): string => fin_chrono_sql($e);
+        $ck = fn(string $e): string => fin_chrono_cle_sql($e);
         // NSIIV → dossier, connu par les sources qui portent les deux.
         db_query("CREATE TEMP TABLE fin_t_nk ON COMMIT DROP AS
             SELECT DISTINCT ON (nsiiv) nsiiv, cle FROM (
-                SELECT nsiiv, " . $ch('chrono') . " AS cle, 1 AS prio FROM fin_src_brique WHERE nsiiv IS NOT NULL
-                UNION ALL SELECT nsiiv, " . $ch('chrono') . ", 2 FROM fin_src_cgi WHERE nsiiv IS NOT NULL AND NOT supprime
-                UNION ALL SELECT nsiiv, " . $ch('chrono') . ", 3 FROM fin_src_x3 WHERE nsiiv IS NOT NULL
+                SELECT nsiiv, " . $ck('chrono') . " AS cle, 1 AS prio FROM fin_src_brique WHERE nsiiv IS NOT NULL
+                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 2 FROM fin_src_cgi WHERE nsiiv IS NOT NULL AND NOT supprime
+                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 3 FROM fin_src_x3 WHERE nsiiv IS NOT NULL
             ) m WHERE cle IS NOT NULL ORDER BY nsiiv, prio");
         db_query("CREATE INDEX ON fin_t_nk (nsiiv)");
         $nk = fn(string $e): string => "(SELECT cle FROM fin_t_nk WHERE nsiiv = $e)";
 
         // Sources qui ouvrent un dossier : API CIL, Brique, CGI.
         db_query("CREATE TEMP TABLE fin_t_kcil ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", s.vin) AS cle, s.* FROM fin_src_cil s");
+            SELECT COALESCE(" . $ck('s.chrono') . ", s.vin) AS cle, s.* FROM fin_src_cil s");
         // Demande CGI supprimée (puis souvent ressaisie, VIN corrigé, sous un
         // nouveau NSIIV) : la ligne Brique de l'ancien NSIIV est périmée, son
         // VIN n'est pas retenu.
@@ -1061,10 +1075,10 @@ function fin_consolider(): array {
             SELECT nsiiv FROM fin_src_cgi WHERE nsiiv IS NOT NULL GROUP BY nsiiv HAVING bool_and(supprime)");
         db_query("CREATE INDEX ON fin_t_nsup (nsiiv)");
         db_query("CREATE TEMP TABLE fin_t_kbri ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle,
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle,
                    EXISTS (SELECT 1 FROM fin_t_nsup n WHERE n.nsiiv = s.nsiiv) AS perime, s.* FROM fin_src_brique s");
         db_query("CREATE TEMP TABLE fin_t_kcgi ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_cgi s WHERE NOT s.supprime");
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_cgi s WHERE NOT s.supprime");
         // VIN → dossier, pour les lignes qui n'ont que le VIN : le dossier le
         // plus récent du véhicule ; pour un bon concessionnaire, le dossier
         // ouvert par le concessionnaire (chrono « …CN… » ou client CIL
@@ -1106,9 +1120,9 @@ function fin_consolider(): array {
 
         // Autres sources : chrono, sinon NSIIV, sinon VIN.
         db_query("CREATE TEMP TABLE fin_t_kx3 ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", " . $nk('s.nsiiv') . ", " . $vk('s.vin') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_x3 s");
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", " . $vk('s.vin') . ", s.nsiiv, s.vin) AS cle, s.* FROM fin_src_x3 s");
         db_query("CREATE TEMP TABLE fin_t_kcai ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ",
+            SELECT COALESCE(" . $ck('s.chrono') . ",
                             CASE WHEN COALESCE(s.n_bon, '') <> '' OR COALESCE(s.statut, '') = 'FACTURE_BON' THEN " . $bk('s.vin') . " END,
                             " . $vk('s.vin') . ", s.vin) AS cle, s.* FROM fin_src_caisse s");
         db_query("CREATE TEMP TABLE fin_t_kpos ON COMMIT DROP AS
@@ -1147,7 +1161,7 @@ function fin_consolider(): array {
         // Point caisse : paiements additionnés par dossier (vide sans la migration 05).
         $pai = fin_paiements_pret();
         db_query($pai ? "CREATE TEMP TABLE fin_t_kpai ON COMMIT DROP AS
-            SELECT COALESCE(" . $ch('s.chrono') . ", " . $vk('s.vin') . ", s.vin) AS cle, s.* FROM fin_src_paiements s"
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $vk('s.vin') . ", s.vin) AS cle, s.* FROM fin_src_paiements s"
             : "CREATE TEMP TABLE fin_t_kpai (cle varchar(40), vin varchar(40), montant numeric(14,2), date_paiement date,
                 client varchar(250), chrono varchar(30)) ON COMMIT DROP");
         db_query("CREATE TEMP TABLE fin_t_pai ON COMMIT DROP AS
@@ -1322,9 +1336,12 @@ function fin_consolider(): array {
                             THEN COALESCE(b.montant_dossier, 0) + COALESCE(b.montant_caisse, 0) END AS montant_paye
                 FROM (
                     SELECT k.cle,
-                        -- VIN : celui de la source la plus sûre (CIL, Brique, CGI, Caisse, X3) ;
-                        -- Brique périmée (demande CGI supprimée) en dernier.
-                        COALESCE(a.vin, CASE WHEN NOT r.perime THEN r.vin END, g.vin, c.vin, x.vin, p.vin, bo.vin, pa.vin, r.vin) AS vin,
+                        -- VIN : celui de la source la plus sûre : CIL, CGI, OptoPlate (lu sur le
+                        -- châssis à la pose), Brique, Caisse, X3. N° de châssis purement numérique
+                        -- dans OptoPlate (zéros de tête perdus à l'import) et Brique périmée
+                        -- (demande CGI supprimée) relégués en fin de liste.
+                        COALESCE(a.vin, g.vin, CASE WHEN p.vin !~ '^[0-9]+$' THEN p.vin END, CASE WHEN NOT r.perime THEN r.vin END,
+                                 c.vin, x.vin, p.vin, bo.vin, pa.vin, r.vin) AS vin,
                         COALESCE(" . implode(', ', array_map($ch, ['a.chrono', 'r.chrono', 'g.chrono', 'x.chrono', 'c.chrono', 'pa.chrono'])) . ") AS chrono,
                         COALESCE(g.nsiiv, r.nsiiv, x.nsiiv, p.nsiiv) AS nsiiv,
                         COALESCE(g.immat, r.immat, p.immat) AS immat,
@@ -1603,8 +1620,9 @@ function fin_dossier_detail(string $cle): ?array {
     // Lignes de la demande : même chrono ou NSIIV. Le VIN seul ne suffit pas
     // (un véhicule a un dossier par demande) : il ne sert qu'aux lignes qui
     // n'ont ni chrono ni NSIIV, et seulement pour le dossier qui les a reçues.
-    $vin = $d['vin'] ?: '#'; $ch = $d['chrono'] ?: '#'; $ns = $d['nsiiv'] ?: '#';
-    $seul_vin = "COALESCE(trim(chrono), '') = '' AND vin = ? AND NOT EXISTS (SELECT 1 FROM fin_dossiers o WHERE o.vin = ? AND o.cle <> ?
+    // Référence DGTTC : partagée par plusieurs véhicules, on ne cherche pas par elle.
+    $vin = $d['vin'] ?: '#'; $ch = ($d['chrono'] && !fin_chrono_partage($d['chrono'])) ? $d['chrono'] : '#'; $ns = $d['nsiiv'] ?: '#';
+    $seul_vin = "(COALESCE(trim(chrono), '') = '' OR upper(ltrim(chrono)) LIKE '" . FIN_CHRONO_PARTAGE_PREFIXE . "%') AND vin = ? AND NOT EXISTS (SELECT 1 FROM fin_dossiers o WHERE o.vin = ? AND o.cle <> ?
                  AND COALESCE(o.date_ref, '1900-01-01') > COALESCE(?::date, '1900-01-01'))";
     $p_vin = [$vin, $vin, $cle, $d['date_ref']];
     $plaques = [$d['plaque_avant'] ?: '#', $d['plaque_arriere'] ?: '#'];
