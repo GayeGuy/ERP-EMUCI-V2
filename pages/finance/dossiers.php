@@ -310,7 +310,7 @@ include __DIR__ . '/../../templates/header.php';
       <option value="sans_chrono" <?= $f['anomalie'] === 'sans_chrono' ? 'selected' : '' ?>>Sans chrono CIL</option>
     </select></div>
   <?php if (fin_paiements_pret()): ?>
-  <div class="fin-fg"><label for="f-caisse">Caisse (BKE, KGO)</label>
+  <div class="fin-fg"><label for="f-caisse">Caisse</label>
     <select id="f-caisse" name="caisse"><option value="">—</option>
       <?php foreach (FIN_SITUATIONS_CAISSE as $k => $l): ?><option value="<?= $k ?>" <?= $f['caisse'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
     </select></div>
