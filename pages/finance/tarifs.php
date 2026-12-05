@@ -58,7 +58,7 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $grp = substr($champ, 7);
                 if (!isset(FIN_GRILLE_DEFAUTS[$grp][$g])) continue;
                 $genre = fin_grille_cle($grp, $g);
-                $lib = 'Prix homologué ' . FIN_GRILLE_GROUPES[$grp] . ' — ' . ($g === 'AUTO2' ? 'Auto (plaques ' . FIN_GRILLE_ABJ_PLAQUES_AUTO2 . ')' : FIN_CATEGORIES[$g]);
+                $lib = ($grp === 'ANCIEN' ? '' : 'Prix homologué ') . FIN_GRILLE_GROUPES[$grp] . ' — ' . ($g === 'AUTO2' ? 'Auto (plaques ' . FIN_GRILLE_ABJ_PLAQUES_AUTO2 . ')' : FIN_CATEGORIES[$g]);
             } else {
                 if (!isset(FIN_CATEGORIES[$g])) continue;
                 $sp = $champ === 'speciale';
@@ -146,7 +146,9 @@ tr.fin-sans-site td:first-child strong{color:#b45309}
     l'emporte ; les autres dossiers suivent le tarif par catégorie ci-dessous.
     Les montants X3 sont hors taxe : ils sont convertis en TTC (TVA <?= (int)round(FIN_TVA * 100) ?> %) avant la comparaison, à <?= (int)FIN_TOLERANCE_ECART ?> F près.
     À <?= h(implode(' et ', FIN_CENTRES_SANS_RECONCILIATION)) ?>, il n'y a plus de réconciliation : le dossier est réglé en caisse (reliquat
-    pour un dossier payé à CIL, prix complet sinon) ; le point caisse importé donne le montant payé et le reste à payer.</p>
+    pour un dossier payé à CIL, prix complet sinon) ; le point caisse importé donne le montant payé et le reste à payer.
+    Un dossier <?= h(implode(' ou ', FIN_CENTRES_SANS_RECONCILIATION)) ?> absent de l'API CIL (dossier ancien) est présumé avoir payé
+    l'ancien prix CIL de la dernière colonne : son reliquat est la différence avec le prix homologué.</p>
   <div class="table-wrap">
   <table class="fin-table">
     <thead><tr><th>Catégorie</th><?php foreach (FIN_GRILLE_GROUPES as $lib_g): ?><th><?= h($lib_g) ?></th><?php endforeach; ?></tr></thead>

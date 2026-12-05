@@ -164,8 +164,9 @@ const FIN_DECISIONS_TROP_PERCU = [
     'erreur'     => 'Erreur de saisie, à corriger',
 ];
 
-// Ancien prix CIL (BKE, KGO), présumé payé par un dossier antérieur aux
-// données de l'API qui règle un reliquat en caisse.
+// Ancien prix CIL (BKE, KGO), présumé déjà payé chez CIL par un dossier absent
+// de l'API (dossier ancien) : son reliquat est la différence avec le prix
+// homologué. Valeurs par défaut, modifiables dans Tarifs (grille « ANCIEN »).
 const FIN_ANCIEN_PRIX_CIL = ['MOTO' => 6300, 'AUTO' => 13300, 'SEMI' => 13300];
 
 // Enregistre la décision prise sur un trop-perçu (fiche du dossier).
@@ -236,10 +237,12 @@ function fin_paiements_pret(): bool {
 // passe après une formule de services et le tarif d'opération spéciale,
 // avant le tarif par catégorie.
 const FIN_GRILLE_PREFIXE = '#GRILLE:';
-const FIN_GRILLE_GROUPES = ['ABJ' => 'CIL Abidjan (ABJ)', 'HOMOL' => 'CIL BKE, KGO et concessionnaires'];
+const FIN_GRILLE_GROUPES = ['ABJ' => 'CIL Abidjan (ABJ)', 'HOMOL' => 'CIL BKE, KGO et concessionnaires',
+                            'ANCIEN' => 'Ancien prix CIL déjà payé (BKE, KGO)'];
 const FIN_GRILLE_DEFAUTS = [
-    'ABJ'   => ['MOTO' => 10713, 'AUTO' => 22317, 'AUTO2' => 23300, 'SEMI' => 12630],
-    'HOMOL' => ['MOTO' => 14100, 'AUTO' => 22600, 'SEMI' => 15570],
+    'ABJ'    => ['MOTO' => 10713, 'AUTO' => 22317, 'AUTO2' => 23300, 'SEMI' => 12630],
+    'HOMOL'  => ['MOTO' => 14100, 'AUTO' => 22600, 'SEMI' => 15570],
+    'ANCIEN' => FIN_ANCIEN_PRIX_CIL,
 ];
 // Plaques facturées par l'API pour l'auto ABJ au second prix.
 const FIN_GRILLE_ABJ_PLAQUES_AUTO2 = 15045;
@@ -510,6 +513,8 @@ function fin_csv_lignes(string $chemin): Generator {
 function fin_detecter_source(array $cles): ?string {
     $a = array_flip($cles);
     if (isset($a['nchrono'], $a['coderec']))               return 'x3';
+    // Import X3 en masse (« dossiers non posés au 31/12/2025 ») : CHRONO, VIN.
+    if (isset($a['coderec'], $a['chrono'], $a['vin']))     return 'x3';
     if (isset($a['ndedossier'], $a['typedenrolement']))    return 'cgi';
     if (isset($a['nnsiiv'], $a['sourcerequete']))          return 'brique';
     if (isset($a['ncil'], $a['statusdossier']))            return 'caisse';
@@ -521,6 +526,29 @@ function fin_detecter_source(array $cles): ?string {
 
 // ── Correspondance colonnes de l'export → table ───────────────
 //    Chaque fonction renvoie [ligne, null] ou [null, motif du rejet].
+
+// Import X3 en masse (« IMPORT_DOSSIER_NON_POSE_AU_31212025 ») : L ; CODE REC ;
+// CHRONO ; VIN ; DATE (AAAAMMJJ, réconciliation) ; CLIENT (code X3) ; montants
+// HT détaillés (sécurisation plaque vierge, pose sécurisation QR code, plaques)
+// ; genre (code X3, ignoré). Dossiers pas encore posés : pas de date de pose.
+function fin_map_x3_masse(array $v): array {
+    $ref = fin_maj($v['chrono'] ?? null, 30);
+    if (!$ref) return [null, 'CHRONO manquant'];
+    $est_nsiiv = (bool)preg_match('/^\d{8}\.\d{5}$/', $ref);
+    $parts = array_filter(array_map(fn($k) => fin_montant($v[$k] ?? null),
+        ['securisationplaquevierge', 'posesecurisationqrcode', 'plaques']), fn($m) => $m !== null);
+    $ht = $parts ? array_sum($parts) : null;
+    return [[
+        'cle_ligne'          => $ref . '|',
+        'chrono'             => $est_nsiiv ? null : $ref,
+        'nsiiv'              => $est_nsiiv ? $ref : null,
+        'vin'                => fin_vin($v['vin'] ?? null),
+        'code_rec'           => fin_txt($v['coderec'] ?? null, 40),
+        'montant_reconcilie' => $ht,
+        'montant_ht'         => $ht,
+        'reconcilie_le'      => fin_date($v['date'] ?? null),
+    ], null];
+}
 
 function fin_map_brique(array $v): array {
     $id = fin_entier($v['id'] ?? null);
@@ -572,6 +600,7 @@ function fin_map_cgi(array $v): array {
 }
 
 function fin_map_x3(array $v): array {
+    if (!array_key_exists('nchrono', $v)) return fin_map_x3_masse($v);
     $ref = fin_maj($v['nchrono'] ?? null, 30);
     if (!$ref) return [null, 'N° Chrono manquant'];
     // Les dossiers sans chrono CIL (ré-immatriculation) portent leur n° NSIIV.
@@ -1309,12 +1338,13 @@ function fin_consolider(): array {
             ) z");
         db_query("CREATE INDEX ON fin_t_new (cle)");
         if ($tp) {
-            // Dossiers BKE/KGO payés en caisse : ancien prix CIL présumé payé
-            // (absent de l'API, reliquat inférieur au prix homologué), puis
-            // montant payé, reste, trop-perçu (alarme levée par une décision).
-            $ancien = 'CASE ' . fin_categorie_sql('n.genre');
-            foreach (FIN_ANCIEN_PRIX_CIL as $c => $m) $ancien .= ' WHEN ' . get_db()->quote($c) . " THEN $m";
-            $ancien .= ' END';
+            // Dossiers BKE/KGO : payé chez CIL = montant de l'API ; absent de
+            // l'API (dossier ancien), ancien prix CIL présumé payé (Tarifs) —
+            // sauf prix plein payé en caisse (nouveau dossier). Les montants
+            // X3 sont hors taxe : la réconciliation ne sert pas de montant payé.
+            // Puis montant payé, reste, trop-perçu (alarme levée par une décision).
+            $ancien = "(SELECT gr.montant FROM fin_t_grille gr WHERE gr.cle = " . get_db()->quote(FIN_GRILLE_PREFIXE . 'ANCIEN:')
+                    . ' || ' . fin_categorie_sql('n.genre') . ')';
             $tol = (int)FIN_TOLERANCE_ECART;
             db_query("UPDATE fin_t_new t SET montant_cil_presume = c.pr, montant_paye = c.paye,
                     reste_a_payer = CASE WHEN t.montant_attendu IS NOT NULL THEN GREATEST(t.montant_attendu - c.paye, 0) END,
@@ -1322,12 +1352,13 @@ function fin_consolider(): array {
                     trop_percu = CASE WHEN c.paye > t.montant_attendu + $tol THEN c.paye - t.montant_attendu END,
                     a_trop_percu = COALESCE(c.paye > t.montant_attendu + $tol, false)
                         AND NOT EXISTS (SELECT 1 FROM fin_trop_percu tp WHERE tp.cle = t.cle AND tp.decision <> 'a_traiter')
-                FROM (SELECT p.cle, p.pr, COALESCE(p.montant_dossier, 0) + p.montant_caisse + COALESCE(p.pr, 0) AS paye
+                FROM (SELECT p.cle, p.pr, COALESCE(p.montant_dossier, 0) + COALESCE(p.montant_caisse, 0) + COALESCE(p.pr, 0) AS paye
                       FROM (SELECT n.cle, n.montant_dossier, n.montant_caisse,
                                    CASE WHEN n.montant_dossier IS NULL AND n.montant_attendu IS NOT NULL
-                                             AND n.montant_caisse < n.montant_attendu - $tol THEN $ancien END AS pr
+                                             AND COALESCE(n.montant_caisse, 0) < n.montant_attendu - $tol
+                                        THEN $ancien END AS pr
                             FROM fin_t_new n
-                            WHERE n.montant_caisse IS NOT NULL AND substring(n.chrono FROM '^[A-Z]{3}') IN ($sans_rec_sql)) p) c
+                            WHERE n.montant_attendu IS NOT NULL AND substring(n.chrono FROM '^[A-Z]{3}') IN ($sans_rec_sql)) p) c
                 WHERE c.cle = t.cle");
         }
         $supprimes = db_query("DELETE FROM fin_dossiers d WHERE NOT EXISTS (SELECT 1 FROM fin_t_new n WHERE n.cle = d.cle)")->rowCount();
@@ -1871,7 +1902,7 @@ function fin_tableau_colonnes(): array {
  * [libellé, classe de pastille], ou null hors BKE / KGO.
  */
 function fin_reliquat(array $d): ?array {
-    if (($d['reste_a_payer'] ?? null) === null || ($d['montant_reconcilie'] ?? null) !== null) return null;
+    if (($d['reste_a_payer'] ?? null) === null) return null;
     if ((float)$d['reste_a_payer'] > FIN_TOLERANCE_ECART) {
         // La pose est bloquée tant qu'un reliquat est impayé : un dossier posé
         // avec un reste est un ancien dossier payé à l'ancien prix, rien de dû.
