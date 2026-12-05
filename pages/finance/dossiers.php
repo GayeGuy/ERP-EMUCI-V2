@@ -61,7 +61,7 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
             json_response(false, $e->getMessage());
         }
         audit_log((int)$user['id'], 'UPDATE', 'finance_dossiers', null, 'Dossier actualisé depuis l\'API CIL : ' . $d['chrono']);
-        $nouv = fin_dossier_detail((string)$_POST['cle']) ?? fin_dossier_detail((string)$l['chrono']);
+        $nouv = fin_dossier_detail((string)$_POST['cle']) ?? fin_dossier_detail(fin_chrono_norm($l['chrono']) ?? $d['chrono']);
         json_response(true, 'Dossier actualisé depuis l\'API CIL.', $nouv);
     }
 
