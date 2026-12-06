@@ -134,7 +134,7 @@ include __DIR__ . '/../../templates/header.php';
     <p class="aide">Paiements des dossiers ouverts chez CIL, par date de paiement.
       Dernière synchronisation : <strong><?= $derniere ? h(fmt_datetime($derniere)) : 'jamais' ?></strong>
       <?= $max_paiement ? '· paiements connus jusqu\'au <strong>' . h(fmt_date($max_paiement)) . '</strong>' : '' ?>.
-      L'écran de suivi resynchronise les derniers jours tout seul, au plus toutes les <?= (int)FIN_SYNC_AUTO_HEURES ?> heures.</p>
+      Les derniers jours sont resynchronisés automatiquement toutes les 2 heures, suivis du recalcul ; en secours, l'écran de suivi s'en charge si rien n'a tourné depuis <?= (int)FIN_SYNC_AUTO_HEURES ?> heures.</p>
     <div class="fin-ligne">
       <div class="fin-fg"><label for="s-du">Du</label><input type="date" id="s-du" value="<?= h(date('Y-m-d', strtotime('-7 days'))) ?>"></div>
       <div class="fin-fg"><label for="s-au">Au</label><input type="date" id="s-au" value="<?= h(date('Y-m-d')) ?>"></div>

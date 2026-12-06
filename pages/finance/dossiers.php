@@ -56,7 +56,11 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $l = fin_cil_par_chrono($d['chrono']);
             if (!$l) json_response(false, 'Chrono inconnu de l\'API CIL.');
-            fin_consolider();
+            // Recalcul des seuls dossiers du véhicule (quelques secondes) ;
+            // complet si ses lignes en touchent trop d'autres.
+            fin_consolider(fin_perimetre([$d['chrono'], $l['chrono']], [$d['nsiiv']], [$d['vin'], $l['vin']]));
+        } catch (FinRecalculEnCours $e) {
+            json_response(false, 'Ligne CIL mise à jour, mais un recalcul du suivi est en cours : rouvrez la fiche dans quelques minutes.');
         } catch (Throwable $e) {
             json_response(false, $e->getMessage());
         }
@@ -65,19 +69,16 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
         json_response(true, 'Dossier actualisé depuis l\'API CIL.', $nouv);
     }
 
-    // Paiements CIL récents, au plus toutes les FIN_SYNC_AUTO_HEURES heures,
-    // déclenché par l'ouverture de l'écran.
+    // Paiements CIL récents, en secours de la tâche planifiée : seulement si
+    // la dernière synchronisation date de plus de FIN_SYNC_AUTO_HEURES heures.
     if ($action === 'sync_auto') {
         $derniere = fin_derniere_sync();
         if ($derniere && strtotime($derniere) > time() - FIN_SYNC_AUTO_HEURES * 3600)
             json_response(true, '', ['synced' => false]);
-        $max = db_fetch_value("SELECT MAX(date_paiement) FROM fin_src_cil");
-        $du  = $max ? date('Y-m-d', strtotime($max . ' -2 days')) : date('Y-m-d', strtotime('-30 days'));
-        // Un trou plus long se charge depuis l'écran Imports (historique).
-        if ($du < date('Y-m-d', strtotime('-90 days'))) $du = date('Y-m-d', strtotime('-90 days'));
         try {
-            $b = fin_sync_cil($du, date('Y-m-d'), (int)$user['id']);
-            if ($b['ajoutees'] || $b['maj']) fin_consolider();
+            $b = fin_sync_recente((int)$user['id']);
+            // Recalcul déjà en cours : il, ou le suivant, prendra ces paiements.
+            if ($b['ajoutees'] || $b['maj']) try { fin_consolider(); } catch (FinRecalculEnCours $e) {}
         } catch (Throwable $e) {
             json_response(false, 'Synchronisation CIL impossible : ' . $e->getMessage());
         }
@@ -237,6 +238,7 @@ include __DIR__ . '/../../templates/header.php';
 .fin-src table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
 .fin-src td{padding:4px 6px;border-bottom:1px solid #f1f5f9;vertical-align:top}
 .fin-src td:first-child{color:#64748b;width:38%}
+.fin-maj{margin:0 0 10px;font-size:12px;color:#64748b}
 .fin-bandeau{display:none;align-items:center;gap:12px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:13px}
 .fin-onglets{display:flex;gap:4px;border-bottom:2px solid var(--border);margin-bottom:16px}
 .fin-onglet{padding:10px 18px;font-size:13.5px;font-weight:700;color:#64748b;text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-2px;display:inline-flex;align-items:center;gap:7px}
@@ -277,6 +279,8 @@ include __DIR__ . '/../../templates/header.php';
 <?php else: ?>
 
 <div class="fin-bandeau" id="fin-bandeau" role="status"></div>
+<?php $fin_sync = fin_derniere_sync(); ?>
+<p class="fin-maj">Paiements CIL synchronisés <?= $fin_sync ? 'le ' . h(fmt_datetime($fin_sync)) : ': jamais' ?></p>
 
 <nav class="fin-onglets" aria-label="Vues du suivi des dossiers">
   <a class="fin-onglet <?= $vue === 'synthese' ? 'actif' : '' ?>" href="<?= h($lien(['vue' => '', 'page' => ''])) ?>" <?= $vue === 'synthese' ? 'aria-current="page"' : '' ?>><i class="ph ph-chart-bar" aria-hidden="true"></i> Synthèse</a>
@@ -673,8 +677,8 @@ function finRendre(d) {
   }
 })();
 
-// Paiements CIL récents : synchronisation en arrière-plan, au plus toutes
-// les <?= (int)FIN_SYNC_AUTO_HEURES ?> heures. Lancée au chargement complet :
+// Paiements CIL récents : la tâche planifiée les synchronise ; en secours,
+// l'écran s'en charge si elle n'a pas tourné depuis <?= (int)FIN_SYNC_AUTO_HEURES ?> heures. Lancée au chargement complet :
 // achParseJson (utilisée par finPost) n'est définie que dans le pied de page.
 document.addEventListener('DOMContentLoaded', () => finPost({action: 'sync_auto'}).then(r => {
   const b = document.getElementById('fin-bandeau');

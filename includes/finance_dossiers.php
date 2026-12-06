@@ -35,9 +35,17 @@ const FIN_API_CHRONO  = 'https://cidata.cilogistique.ci/EmuciServices_prod/getda
 // signalé « ouvert non reçu ».
 const FIN_DELAI_RECEPTION_JOURS = 7;
 
-// Synchronisation automatique de l'API à l'ouverture de l'écran de suivi
-// quand la dernière date de plus de ce délai (en heures).
-const FIN_SYNC_AUTO_HEURES = 6;
+// Synchronisation de l'API à l'ouverture de l'écran de suivi, en secours :
+// la tâche planifiée (cron/finance_sync.php) la fait toutes les 2 heures ;
+// l'écran ne s'en charge que si la dernière date de plus de ce délai (heures).
+const FIN_SYNC_AUTO_HEURES = 12;
+
+// Recalcul partiel (fiche du dossier) : au-delà de ce nombre de chronos,
+// NSIIV, VIN, plaques et immatriculations reliés, recalcul complet.
+const FIN_PERIMETRE_MAX = 1000;
+
+// Un recalcul du suivi est déjà en cours (verrou pris par un autre).
+class FinRecalculEnCours extends RuntimeException {}
 
 const FIN_SOURCES = [
     'api_cil'   => 'API CIL',
@@ -1042,17 +1050,146 @@ function fin_derniere_sync(): ?string {
     return db_fetch_value("SELECT MAX(cree_le) FROM fin_imports WHERE source='api_cil'") ?: null;
 }
 
+// Paiements CIL récents : depuis le dernier paiement connu (deux jours de
+// recouvrement), 90 jours au plus ; un trou plus long se charge depuis
+// l'écran Imports (historique). Tâche planifiée et, en secours, écran de suivi.
+function fin_sync_recente(?int $uid): array {
+    $max = db_fetch_value("SELECT MAX(date_paiement) FROM fin_src_cil");
+    $du  = $max ? date('Y-m-d', strtotime($max . ' -2 days')) : date('Y-m-d', strtotime('-30 days'));
+    if ($du < date('Y-m-d', strtotime('-90 days'))) $du = date('Y-m-d', strtotime('-90 days'));
+    if ($du > date('Y-m-d')) $du = date('Y-m-d');
+    return fin_sync_cil($du, date('Y-m-d'), $uid) + ['du' => $du];
+}
+
 // ── Consolidation ──────────────────────────────────────────────
+
+// Tableau PHP → tableau PostgreSQL littéral (paramètre « ?::text[] »), vide compris.
+function fin_pg_liste(array $v): string {
+    return fin_pg_tableau($v) ?? '{}';
+}
+
+// Plaque (n° de consommable) ou immatriculation → VIN, toutes lignes
+// confondues ; l'appelant ne garde que les clés d'un seul véhicule.
+function fin_pv_sql(bool $opto): string {
+    return "SELECT 'P:' || upper(trim(num_consommable)) AS k, vin FROM fin_src_pose
+             WHERE vin IS NOT NULL AND COALESCE(trim(num_consommable), '') <> ''
+            UNION ALL SELECT 'I:' || immat, vin FROM fin_src_pose WHERE vin IS NOT NULL AND immat IS NOT NULL
+            UNION ALL SELECT 'I:' || immat, vin FROM fin_src_cgi WHERE vin IS NOT NULL AND immat IS NOT NULL
+            UNION ALL SELECT 'I:' || immat, vin FROM fin_src_brique WHERE vin IS NOT NULL AND immat IS NOT NULL"
+        . ($opto ? "
+            UNION ALL SELECT 'P:' || upper(trim(num_consommable)), upper(trim(vin)) FROM import_optoplate
+             WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(num_consommable), '') <> ''
+            UNION ALL SELECT 'I:' || upper(trim(immatriculation)), upper(trim(vin)) FROM import_optoplate
+             WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(immatriculation), '') <> ''" : '');
+}
+
+// Tables sources et, pour chacune, la condition « ligne du périmètre » :
+// chrono normalisé, NSIIV, VIN, plaque ou immatriculation dans les ensembles
+// donnés. Renvoie [source => [table, condition SQL, paramètres]].
+function fin_perimetre_sources(array $e, bool $opto): array {
+    $chn = "regexp_replace(upper(replace(chrono, '/', '-')), '[^A-Z0-9-]', '', 'g')";   // = clé du chrono s'il est valide
+    $cols = [
+        'cil'    => ['fin_src_cil',    ['chronos' => $chn, 'vins' => 'vin']],
+        'brique' => ['fin_src_brique', ['chronos' => $chn, 'nsiivs' => 'nsiiv', 'vins' => 'vin']],
+        'cgi'    => ['fin_src_cgi',    ['chronos' => $chn, 'nsiivs' => 'nsiiv', 'vins' => 'vin']],
+        'x3'     => ['fin_src_x3',     ['chronos' => $chn, 'nsiivs' => 'nsiiv', 'vins' => 'vin']],
+        'caisse' => ['fin_src_caisse', ['chronos' => $chn, 'vins' => 'vin']],
+        'pose'   => ['fin_src_pose',   ['nsiivs' => 'nsiiv', 'vins' => 'vin', 'plaques' => 'upper(trim(num_consommable))', 'immats' => 'immat']],
+    ];
+    if (fin_bons_pret()) $cols['bons'] = ['fin_src_bons', ['vins' => 'vin']];
+    if (fin_paiements_pret()) $cols['paiements'] = ['fin_src_paiements', ['chronos' => $chn, 'vins' => 'vin']];
+    if ($opto) $cols['optoplate'] = ['import_optoplate', ['nsiivs' => 'numero_dossier', 'vins' => 'upper(trim(vin))',
+        'plaques' => 'upper(trim(num_consommable))', 'immats' => 'upper(trim(immatriculation))']];
+    $r = [];
+    foreach ($cols as $s => [$table, $exprs]) {
+        $ou = []; $prm = [];
+        foreach ($exprs as $ens => $x) if (!empty($e[$ens])) { $ou[] = "$x = ANY (?::text[])"; $prm[] = fin_pg_liste($e[$ens]); }
+        $r[$s] = [$table, $ou ? implode(' OR ', $ou) : 'false', $prm];
+    }
+    return $r;
+}
+
+// Périmètre d'un recalcul partiel : de proche en proche, toutes les lignes
+// sources qui partagent un chrono, un NSIIV ou un VIN avec celles du départ
+// (plus les poses reliées par plaque ou immatriculation, et le véhicule
+// qu'elles désignent). Le recalcul de ces seules lignes donne les mêmes
+// dossiers que le recalcul complet : chaque rattachement (NSIIV → dossier,
+// VIN → dossier le plus récent…) ne dépend que de lignes du périmètre.
+// null : périmètre trop grand (FIN_PERIMETRE_MAX), recalcul complet.
+function fin_perimetre(array $chronos, array $nsiivs, array $vins): ?array {
+    $opto = (bool)db_fetch_value("SELECT to_regclass('public.import_optoplate') IS NOT NULL");
+    $ck = fin_chrono_cle_sql('chrono');
+    $attr = [   // chrono (clé), NSIIV, VIN, plaque, immatriculation de chaque ligne
+        'cil'       => [$ck, null, 'vin', null, null],
+        'brique'    => [$ck, 'nsiiv', 'vin', null, 'immat'],
+        'cgi'       => [$ck, 'nsiiv', 'vin', null, 'immat'],
+        'x3'        => [$ck, 'nsiiv', 'vin', null, null],
+        'caisse'    => [$ck, null, 'vin', null, null],
+        'pose'      => [null, 'nsiiv', 'vin', 'upper(trim(num_consommable))', 'immat'],
+        'bons'      => [null, null, 'vin', null, null],
+        'paiements' => [$ck, null, 'vin', null, null],
+        'optoplate' => [null, 'numero_dossier', "NULLIF(upper(trim(vin)), '')", 'upper(trim(num_consommable))', 'upper(trim(immatriculation))'],
+    ];
+    $ens = ['chronos', 'nsiivs', 'vins', 'plaques', 'immats'];
+    $p = array_fill_keys($ens, []);
+    $nouv = ['chronos' => array_map(fn($c) => fin_chrono_partage($c) ? null : fin_chrono_norm($c), $chronos),
+             'nsiivs' => $nsiivs, 'vins' => $vins];
+    for ($tour = 0; $tour < 12; $tour++) {
+        $delta = []; $taille = 0;
+        foreach ($nouv as $e => $vals) foreach ($vals as $v) {
+            if ($v === null || trim((string)$v) === '' || isset($p[$e][$v])) continue;
+            $p[$e][$v] = true; $delta[$e][] = (string)$v;
+        }
+        if (!$delta) return array_map(fn($x) => array_map('strval', array_keys($x)), $p);
+        foreach ($p as $x) $taille += count($x);
+        if ($taille > FIN_PERIMETRE_MAX) return null;
+        $sql = []; $prm = [];
+        foreach (fin_perimetre_sources($delta, $opto) as $s => [$table, $cond, $pr]) {
+            if ($cond === 'false') continue;
+            $c = array_map(fn($x) => $x === null ? 'NULL::text' : "($x)::text", $attr[$s]);
+            $sql[] = "SELECT $c[0] AS k, $c[1] AS n, $c[2] AS v, $c[3] AS pl, $c[4] AS im FROM $table WHERE $cond";
+            array_push($prm, ...$pr);
+        }
+        $nouv = array_fill_keys($ens, []);
+        if ($sql) foreach (db_fetch_all(implode("\nUNION ", $sql), $prm) as $r) {
+            $nouv['chronos'][] = $r['k']; $nouv['nsiivs'][] = $r['n']; $nouv['vins'][] = $r['v'];
+            $nouv['plaques'][] = $r['pl']; $nouv['immats'][] = $r['im'];
+        }
+        // Pose rattachée par plaque ou immatriculation : au véhicule que la
+        // clé désigne, s'il est seul à la porter.
+        $cles = array_merge(array_map(fn($x) => "P:$x", $delta['plaques'] ?? []), array_map(fn($x) => "I:$x", $delta['immats'] ?? []));
+        if ($cles) foreach (db_fetch_all("SELECT MIN(vin) AS vin FROM (" . fin_pv_sql($opto) . ") pi
+                WHERE k = ANY (?::text[]) GROUP BY k HAVING COUNT(DISTINCT vin) = 1", [fin_pg_liste($cles)]) as $r)
+            $nouv['vins'][] = $r['vin'];
+    }
+    return null;
+}
 
 // Reconstruit fin_dossiers à partir des tables sources. Un dossier par
 // demande : clé = chrono (sinon NSIIV, sinon VIN) ; pour chaque source, la
 // ligne la plus récente du dossier.
-function fin_consolider(): array {
+// $p (fin_perimetre) : recalcul des seuls dossiers du périmètre, en quelques
+// secondes au lieu de plusieurs minutes (fiche du dossier).
+function fin_consolider(?array $p = null): array {
     $t0 = microtime(true);
     $opto = (bool)db_fetch_value("SELECT to_regclass('public.import_optoplate') IS NOT NULL");
     $delai = (int)FIN_DELAI_RECEPTION_JOURS;
     db_begin();
     try {
+        // Un seul recalcul à la fois (tâche planifiée, imports, fiche) : deux
+        // recalculs simultanés se disputeraient les mêmes lignes, et le plus
+        // lent réécrirait un état plus ancien. Verrou relâché avec la transaction.
+        if (!(int)db_fetch_value("SELECT CASE WHEN pg_try_advisory_xact_lock(hashtext('fin_consolider')) THEN 1 ELSE 0 END"))
+            throw new FinRecalculEnCours('Un recalcul du suivi est déjà en cours. Réessayez dans quelques minutes.');
+        // Recalcul partiel : les lignes du périmètre, copiées en tables
+        // temporaires, remplacent les tables sources.
+        $sources = fin_perimetre_sources($p ?? [], $opto);
+        $src = fn(string $s): string => $p ? "fin_p_$s" : $sources[$s][0];
+        // Compilation JIT : près de 5 s pour une requête qui ne traite ici que
+        // quelques lignes (le coût estimé, sans statistiques, la déclenche).
+        if ($p) db_query("SET LOCAL jit = off");
+        if ($p) foreach ($sources as $s => [$table, $cond, $pr])
+            db_query("CREATE TEMP TABLE fin_p_$s ON COMMIT DROP AS SELECT * FROM $table WHERE $cond", $pr);
         // Un dossier = une demande = un chrono. Un chrono ne désigne qu'un
         // véhicule ; un même véhicule revient sous un nouveau chrono à chaque
         // nouvelle demande (rachat, réimmatriculation…) : le VIN ne sert de clé
@@ -1067,9 +1204,9 @@ function fin_consolider(): array {
         // NSIIV → dossier, connu par les sources qui portent les deux.
         db_query("CREATE TEMP TABLE fin_t_nk ON COMMIT DROP AS
             SELECT DISTINCT ON (nsiiv) nsiiv, cle FROM (
-                SELECT nsiiv, " . $ck('chrono') . " AS cle, 1 AS prio FROM fin_src_brique WHERE nsiiv IS NOT NULL
-                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 2 FROM fin_src_cgi WHERE nsiiv IS NOT NULL AND NOT supprime
-                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 3 FROM fin_src_x3 WHERE nsiiv IS NOT NULL
+                SELECT nsiiv, " . $ck('chrono') . " AS cle, 1 AS prio FROM " . $src('brique') . " WHERE nsiiv IS NOT NULL
+                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 2 FROM " . $src('cgi') . " WHERE nsiiv IS NOT NULL AND NOT supprime
+                UNION ALL SELECT nsiiv, " . $ck('chrono') . ", 3 FROM " . $src('x3') . " WHERE nsiiv IS NOT NULL
             ) m WHERE cle IS NOT NULL ORDER BY nsiiv, prio");
         db_query("CREATE INDEX ON fin_t_nk (nsiiv)");
         $nk = fn(string $e): string => "(SELECT cle FROM fin_t_nk WHERE nsiiv = $e)";
@@ -1079,13 +1216,13 @@ function fin_consolider(): array {
         // nouveau NSIIV) : la ligne Brique de l'ancien NSIIV est périmée, son
         // VIN n'est pas retenu.
         db_query("CREATE TEMP TABLE fin_t_nsup ON COMMIT DROP AS
-            SELECT nsiiv FROM fin_src_cgi WHERE nsiiv IS NOT NULL GROUP BY nsiiv HAVING bool_and(supprime)");
+            SELECT nsiiv FROM " . $src('cgi') . " WHERE nsiiv IS NOT NULL GROUP BY nsiiv HAVING bool_and(supprime)");
         db_query("CREATE INDEX ON fin_t_nsup (nsiiv)");
         db_query("CREATE TEMP TABLE fin_t_kbri ON COMMIT DROP AS
             SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, " . $kv('s.vin') . ") AS cle,
-                   EXISTS (SELECT 1 FROM fin_t_nsup n WHERE n.nsiiv = s.nsiiv) AS perime, s.* FROM fin_src_brique s");
+                   EXISTS (SELECT 1 FROM fin_t_nsup n WHERE n.nsiiv = s.nsiiv) AS perime, s.* FROM " . $src('brique') . " s");
         db_query("CREATE TEMP TABLE fin_t_kcgi ON COMMIT DROP AS
-            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, " . $kv('s.vin') . ") AS cle, s.* FROM fin_src_cgi s WHERE NOT s.supprime");
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", s.nsiiv, " . $kv('s.vin') . ") AS cle, s.* FROM " . $src('cgi') . " s WHERE NOT s.supprime");
         // Paiement CIL sans chrono utilisable : dossier le plus récent du
         // véhicule chez Brique / CGI, plutôt qu'un dossier à part.
         db_query("CREATE TEMP TABLE fin_t_vk0 ON COMMIT DROP AS
@@ -1095,7 +1232,7 @@ function fin_consolider(): array {
         db_query("CREATE INDEX ON fin_t_vk0 (vin)");
         db_query("CREATE TEMP TABLE fin_t_kcil ON COMMIT DROP AS
             SELECT COALESCE(" . $ck('s.chrono') . ", (SELECT cle FROM fin_t_vk0 WHERE vin = s.vin), " . $kv('s.vin') . ") AS cle, s.*
-            FROM fin_src_cil s");
+            FROM " . $src('cil') . " s");
         // VIN → dossier, pour les lignes qui n'ont que le VIN : le dossier le
         // plus récent du véhicule ; pour un bon concessionnaire, le dossier
         // ouvert par le concessionnaire (chrono « …CN… » ou client CIL
@@ -1119,34 +1256,28 @@ function fin_consolider(): array {
         // Plaque (n° de consommable) ou immatriculation → VIN, s'ils ne
         // désignent qu'un seul véhicule : rattache au dossier posé les lignes
         // OptoPlate connues seulement par un NSIIV sans correspondance.
+        // Recalcul partiel : « un seul véhicule » vérifié sur toutes les lignes,
+        // pour les seules clés du périmètre.
+        $cles_pv = $p ? array_merge(array_map(fn($x) => "P:$x", $p['plaques']), array_map(fn($x) => "I:$x", $p['immats'])) : [];
         db_query("CREATE TEMP TABLE fin_t_pv ON COMMIT DROP AS
-            SELECT k, MIN(vin) AS vin FROM (
-                SELECT 'P:' || upper(trim(num_consommable)) AS k, vin FROM fin_src_pose
-                 WHERE vin IS NOT NULL AND COALESCE(trim(num_consommable), '') <> ''
-                UNION ALL SELECT 'I:' || immat, vin FROM fin_src_pose WHERE vin IS NOT NULL AND immat IS NOT NULL
-                UNION ALL SELECT 'I:' || immat, vin FROM fin_src_cgi WHERE vin IS NOT NULL AND immat IS NOT NULL
-                UNION ALL SELECT 'I:' || immat, vin FROM fin_src_brique WHERE vin IS NOT NULL AND immat IS NOT NULL"
-                . ($opto ? "
-                UNION ALL SELECT 'P:' || upper(trim(num_consommable)), upper(trim(vin)) FROM import_optoplate
-                 WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(num_consommable), '') <> ''
-                UNION ALL SELECT 'I:' || upper(trim(immatriculation)), upper(trim(vin)) FROM import_optoplate
-                 WHERE COALESCE(trim(vin), '') <> '' AND COALESCE(trim(immatriculation), '') <> ''" : '') . "
-            ) pi GROUP BY k HAVING COUNT(DISTINCT vin) = 1");
+            SELECT k, MIN(vin) AS vin FROM (" . fin_pv_sql($opto) . ") pi"
+            . ($p ? " WHERE k = ANY (?::text[])" : '') . " GROUP BY k HAVING COUNT(DISTINCT vin) = 1",
+            $p ? [fin_pg_liste($cles_pv)] : []);
         db_query("CREATE INDEX ON fin_t_pv (k)");
         $pv = fn(string $e): string => $vk("(SELECT vin FROM fin_t_pv WHERE k = $e)");
 
         // Autres sources : chrono, sinon NSIIV, sinon VIN.
         db_query("CREATE TEMP TABLE fin_t_kx3 ON COMMIT DROP AS
-            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", " . $vk('s.vin') . ", s.nsiiv, " . $kv('s.vin') . ") AS cle, s.* FROM fin_src_x3 s");
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $nk('s.nsiiv') . ", " . $vk('s.vin') . ", s.nsiiv, " . $kv('s.vin') . ") AS cle, s.* FROM " . $src('x3') . " s");
         db_query("CREATE TEMP TABLE fin_t_kcai ON COMMIT DROP AS
             SELECT COALESCE(" . $ck('s.chrono') . ",
                             CASE WHEN COALESCE(s.n_bon, '') <> '' OR COALESCE(s.statut, '') = 'FACTURE_BON' THEN " . $bk('s.vin') . " END,
-                            " . $vk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM fin_src_caisse s");
+                            " . $vk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM " . $src('caisse') . " s");
         db_query("CREATE TEMP TABLE fin_t_kpos ON COMMIT DROP AS
             SELECT COALESCE(" . $nk('s.nsiiv') . ", " . $vk('s.vin') . ", " . $pv("'P:' || upper(trim(s.num_consommable))") . ",
                             " . $pv("'I:' || s.immat") . ", s.nsiiv, " . $kv('s.vin') . ") AS cle,
                    s.vin, s.date_installation, s.position, s.num_consommable, s.immat, s.nsiiv, s.site
-            FROM fin_src_pose s WHERE COALESCE(s.statut_plaque, 'in_use') = 'in_use'"
+            FROM " . $src('pose') . " s WHERE COALESCE(s.statut_plaque, 'in_use') = 'in_use'"
             . ($opto ? "
             UNION ALL
             SELECT COALESCE(" . $nk('o.numero_dossier') . ", " . $vk("NULLIF(upper(trim(o.vin)), '')") . ",
@@ -1154,7 +1285,7 @@ function fin_consolider(): array {
                             o.numero_dossier, " . $kv("NULLIF(upper(trim(o.vin)), '')") . "),
                    NULLIF(upper(trim(o.vin)), ''), o.date_installation, lower(o.position), o.num_consommable, upper(o.immatriculation),
                    o.numero_dossier, o.site_nom_emuci
-            FROM import_optoplate o WHERE o.statut_plaque = 'in_use'" : ''));
+            FROM " . $src('optoplate') . " o WHERE o.statut_plaque = 'in_use'" : ''));
 
         db_query("CREATE TEMP TABLE fin_t_cil ON COMMIT DROP AS
             SELECT DISTINCT ON (cle) * FROM fin_t_kcil WHERE cle IS NOT NULL ORDER BY cle, date_paiement DESC NULLS LAST");
@@ -1172,13 +1303,13 @@ function fin_consolider(): array {
         // Bons concessionnaire : table vide tant que la migration 04 n'est pas passée.
         $bons = fin_bons_pret();
         db_query($bons ? "CREATE TEMP TABLE fin_t_bon ON COMMIT DROP AS
-            SELECT DISTINCT ON (cle) * FROM (SELECT COALESCE(" . $bk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM fin_src_bons s) x ORDER BY cle, date_bon DESC NULLS LAST"
+            SELECT DISTINCT ON (cle) * FROM (SELECT COALESCE(" . $bk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM " . $src('bons') . " s) x ORDER BY cle, date_bon DESC NULLS LAST"
             : "CREATE TEMP TABLE fin_t_bon (cle varchar(40), vin varchar(40), n_bon varchar(60), date_bon date, montant numeric(14,2),
                 concessionnaire varchar(120), genre varchar(60), date_reception date) ON COMMIT DROP");
         // Point caisse : paiements additionnés par dossier (vide sans la migration 05).
         $pai = fin_paiements_pret();
         db_query($pai ? "CREATE TEMP TABLE fin_t_kpai ON COMMIT DROP AS
-            SELECT COALESCE(" . $ck('s.chrono') . ", " . $vk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM fin_src_paiements s"
+            SELECT COALESCE(" . $ck('s.chrono') . ", " . $vk('s.vin') . ", " . $kv('s.vin') . ") AS cle, s.* FROM " . $src('paiements') . " s"
             : "CREATE TEMP TABLE fin_t_kpai (cle varchar(40), vin varchar(40), montant numeric(14,2), date_paiement date,
                 client varchar(250), chrono varchar(30)) ON COMMIT DROP");
         db_query("CREATE TEMP TABLE fin_t_pai ON COMMIT DROP AS
@@ -1302,6 +1433,10 @@ function fin_consolider(): array {
                       OR (g.cle IS NOT NULL AND g.type_dossier = 'Primo' AND g.chrono IS NULL AND COALESCE(g.source, '') = ''
                           AND a.cle IS NULL AND r.chrono IS NULL), false)";   // chrono CIL connu ailleurs : pas une opération spéciale
         $tarif_speciale_defaut = fin_tarif_speciale_defaut_sql(fin_categorie_sql('b.genre'));
+        // VIN de la ligne, sauf s'il ne fait que répéter son chrono, son NSIIV ou
+        // la clé du dossier (ligne CGI sans chrono dont le VIN est le chrono).
+        $vin_ok = fn(string $s, bool $ns = false): string => "CASE WHEN upper(trim($s.vin)) NOT IN (k.cle, upper(trim(COALESCE($s.chrono, '')))"
+            . ($ns ? ", upper(trim(COALESCE($s.nsiiv, '')))" : '') . ") THEN $s.vin END";
         db_query("CREATE TEMP TABLE fin_t_new (LIKE fin_dossiers INCLUDING DEFAULTS) ON COMMIT DROP");
         db_query("INSERT INTO fin_t_new (" . implode(', ', $cols) . ")
             SELECT z.cle, z.vin, z.chrono, z.nsiiv, z.immat, z.canal, z.type_dossier, z.type_dossier_cil, z.genre, z.centre, z.client, z.type_client,
@@ -1354,11 +1489,13 @@ function fin_consolider(): array {
                 FROM (
                     SELECT k.cle,
                         -- VIN : celui de la source la plus sûre : CIL, CGI, OptoPlate (lu sur le
-                        -- châssis à la pose), Brique, Caisse, X3. N° de châssis purement numérique
-                        -- dans OptoPlate (zéros de tête perdus à l'import) et Brique périmée
-                        -- (demande CGI supprimée) relégués en fin de liste.
-                        COALESCE(a.vin, g.vin, CASE WHEN p.vin !~ '^[0-9]+$' THEN p.vin END, CASE WHEN NOT r.perime THEN r.vin END,
-                                 c.vin, x.vin, p.vin, bo.vin, pa.vin, r.vin) AS vin,
+                        -- châssis à la pose), Brique, Caisse, X3. Relégués en fin de liste : n° de
+                        -- châssis purement numérique dans OptoPlate (zéros de tête perdus à
+                        -- l'import), Brique périmée (demande CGI supprimée) et VIN qui n'est que
+                        -- le chrono ou le NSIIV de sa ligne ou du dossier (mauvais champ).
+                        COALESCE(" . $vin_ok('a') . ", " . $vin_ok('g', true) . ", CASE WHEN p.vin !~ '^[0-9]+$' THEN p.vin END,
+                                 CASE WHEN NOT r.perime THEN " . $vin_ok('r', true) . " END, " . $vin_ok('c') . ", " . $vin_ok('x', true) . ",
+                                 p.vin, bo.vin, pa.vin, r.vin, a.vin, g.vin, c.vin, x.vin) AS vin,
                         COALESCE(" . implode(', ', array_map($ch, ['a.chrono', 'r.chrono', 'g.chrono', 'x.chrono', 'c.chrono', 'pa.chrono'])) . ") AS chrono,
                         COALESCE(g.nsiiv, r.nsiiv, x.nsiiv, p.nsiiv) AS nsiiv,
                         COALESCE(g.immat, r.immat, p.immat) AS immat,
@@ -1495,7 +1632,12 @@ function fin_consolider(): array {
                             WHERE n.montant_attendu IS NOT NULL AND substring(n.chrono FROM '^[A-Z]{3}') IN ($sans_rec_sql)) p) c
                 WHERE c.cle = t.cle");
         }
-        $supprimes = db_query("DELETE FROM fin_dossiers d WHERE NOT EXISTS (SELECT 1 FROM fin_t_new n WHERE n.cle = d.cle)")->rowCount();
+        // Recalcul partiel : seuls les dossiers du périmètre (par leur clé, leur
+        // VIN ou leur NSIIV) peuvent disparaître.
+        $supprimes = db_query("DELETE FROM fin_dossiers d WHERE NOT EXISTS (SELECT 1 FROM fin_t_new n WHERE n.cle = d.cle)"
+            . ($p ? " AND (d.cle = ANY (?::text[]) OR d.vin = ANY (?::text[]) OR d.nsiiv = ANY (?::text[]))" : ''),
+            $p ? [fin_pg_liste(array_merge($p['chronos'], $p['nsiivs'], array_map(fn($v) => "V:$v", $p['vins']))),
+                  fin_pg_liste($p['vins']), fin_pg_liste($p['nsiivs'])] : [])->rowCount();
         $comp = array_values(array_diff($cols, ['cle', 'maj_le']));
         $res = db_query("INSERT INTO fin_dossiers (" . implode(', ', $cols) . ")
             SELECT " . implode(', ', $cols) . " FROM fin_t_new
@@ -1511,7 +1653,7 @@ function fin_consolider(): array {
         throw $e;
     }
     return ['dossiers' => $nb, 'modifies' => $ecrits, 'supprimes' => $supprimes, 'trop_percus_nouveaux' => $trop_nouveaux,
-            'duree_ms' => (int)round((microtime(true) - $t0) * 1000)];
+            'partiel' => $p !== null, 'duree_ms' => (int)round((microtime(true) - $t0) * 1000)];
 }
 
 // ── Lecture pour les écrans ────────────────────────────────────

@@ -30,3 +30,6 @@ services:
         sync: false
       - key: APP_TIMEZONE
         value: Africa/Abidjan
+      # Jeton de api/cron_finance.php (cron-job.org), 32 caractères au moins.
+      - key: CRON_TOKEN
+        sync: false
