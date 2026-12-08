@@ -581,23 +581,39 @@ function fin_detecter_source(array $cles): ?string {
 
 // Import X3 en masse (« IMPORT_DOSSIER_NON_POSE_AU_31212025 ») : L ; CODE REC ;
 // CHRONO ; VIN ; DATE (AAAAMMJJ, réconciliation) ; CLIENT (code X3) ; montants
-// HT détaillés (sécurisation plaque vierge, pose sécurisation QR code, plaques)
+// TTC détaillés (sécurisation plaque vierge, pose sécurisation QR code, plaques)
 // ; genre (code X3, ignoré). Dossiers pas encore posés : pas de date de pose.
 function fin_map_x3_masse(array $v): array {
     $ref = fin_maj($v['chrono'] ?? null, 30);
     if (!$ref) return [null, 'CHRONO manquant'];
     $est_nsiiv = (bool)preg_match('/^\d{8}\.\d{5}$/', $ref);
-    $parts = array_filter(array_map(fn($k) => fin_montant($v[$k] ?? null),
-        ['securisationplaquevierge', 'posesecurisationqrcode', 'plaques']), fn($m) => $m !== null);
-    $ht = $parts ? array_sum($parts) : null;
+    // Les trois montants s'additionnent. Les intitulés varient d'un export à
+    // l'autre (« sécurisation plaque vierge » / « sécurisation plaques
+    // vierge », « pose sécurisation QR code » / « Sécurisation qr code ») :
+    // une variante non reconnue faisait réconcilier le seul montant plaques
+    // (14 060 au lieu de 22 600). Colonnes repérées par motif.
+    $parts = [];
+    foreach (['/vierge/', '/qrcode/', '/^(montant)?plaques?$/'] as $motif) {
+        foreach ($v as $k => $val) {
+            if (!preg_match($motif, (string)$k)) continue;
+            if (($m = fin_montant($val)) !== null) $parts[] = $m;
+            break;
+        }
+    }
+    // Montants TTC (la somme égale le montant du dossier reçu, ex. 22 600) :
+    // enregistrés en TTC, le HT en est déduit. Comptés en HT, ils prenaient
+    // 18 % de TVA de trop au contrôle d'écart.
+    $ttc = $parts ? array_sum($parts) : null;
+    $ht  = $ttc === null ? null : number_format($ttc / (1 + FIN_TVA), 2, '.', '');
     return [[
         'cle_ligne'          => $ref . '|',
         'chrono'             => $est_nsiiv ? null : $ref,
         'nsiiv'              => $est_nsiiv ? $ref : null,
         'vin'                => fin_vin($v['vin'] ?? null),
         'code_rec'           => fin_txt($v['coderec'] ?? null, 40),
-        'montant_reconcilie' => $ht,
+        'montant_reconcilie' => $ttc,
         'montant_ht'         => $ht,
+        'montant_ttc'        => $ttc,
         'reconcilie_le'      => fin_date($v['date'] ?? null),
     ], null];
 }
