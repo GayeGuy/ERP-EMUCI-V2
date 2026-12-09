@@ -59,9 +59,11 @@ function brique_indisponible(): ?string {
 /**
  * Appel HTTP brut. Ne suit pas les redirections : Brique renvoie vers sa
  * page de connexion (302) quand il n'accepte pas la session.
+ * $basic : [identifiant, mot de passe] pour une authentification Basic
+ * (OptoPlate direct, includes/optoplate_direct.php).
  * Renvoie ['code' => int (0 si pas de réponse), 'corps' => string, 'erreur' => ?string, 'duree_ms' => int].
  */
-function brique_http(string $methode, string $url, ?array $json, ?string $jeton, int $delai): array {
+function brique_http(string $methode, string $url, ?array $json, ?string $jeton, int $delai, ?array $basic = null): array {
     $ch = curl_init($url);
     $entetes = ['Accept: application/json'];
     if ($jeton !== null) $entetes[] = 'Authorization: Bearer ' . $jeton;
@@ -77,6 +79,10 @@ function brique_http(string $methode, string $url, ?array $json, ?string $jeton,
         CURLOPT_USERAGENT      => 'ERP-EMUCI',
     ]);
     if ($json !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($json));
+    if ($basic !== null) {
+        curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        curl_setopt($ch, CURLOPT_USERPWD, $basic[0] . ':' . $basic[1]);
+    }
     $t0    = microtime(true);
     $corps = curl_exec($ch);
     $code  = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);

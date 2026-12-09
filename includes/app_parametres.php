@@ -22,6 +22,13 @@ const APP_PARAMETRES = [
     'brique_delai'       => ["Délai d'attente des appels à Brique (secondes)", '20'],
     'brique_jeton'       => ['Jeton de connexion Brique en cours (chiffré)', ''],
     'brique_jeton_exp'   => ['Expiration du jeton Brique (horodatage Unix)', '0'],
+    // OptoPlate interrogé directement (includes/optoplate_direct.php), sans
+    // passer par Brique : serveur protégé par une authentification Basic.
+    'optoplate_actif'       => ['Connexion directe à OptoPlate active', '0'],
+    'optoplate_url'         => ["Adresse de l'API externe OptoPlate", 'https://reditfront.digimmat.ci/FR/external-api'],
+    'optoplate_utilisateur' => ['Identifiant OptoPlate (authentification Basic)', ''],
+    'optoplate_mdp'         => ['Mot de passe OptoPlate (chiffré)', ''],
+    'optoplate_delai'       => ["Délai d'attente des appels à OptoPlate (secondes)", '20'],
 ];
 
 function app_parametres_pret(): bool {

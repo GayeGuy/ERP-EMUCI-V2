@@ -10,7 +10,7 @@ require_once __DIR__ . '/../../includes/session.php';
 require_once __DIR__ . '/../../includes/audit.php';
 require_once __DIR__ . '/../../includes/helpers.php';
 require_once __DIR__ . '/../../includes/notifications.php';
-require_once __DIR__ . '/../../includes/brique.php';
+require_once __DIR__ . '/../../includes/optoplate_direct.php';
 
 require_auth();
 
@@ -97,9 +97,80 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         json_response(true, $r['trouve'] ? "Réponse reçue en {$r['duree_ms']} ms." : "Rien ne correspond (404), réponse en {$r['duree_ms']} ms.",
             ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null]);
     }
+    // ── OptoPlate en direct : enregistrer
+    if ($action === 'opto_enregistrer') {
+        $url   = rtrim(trim((string)($_POST['url'] ?? '')), '/');
+        $util  = trim((string)($_POST['utilisateur'] ?? ''));
+        $mdp   = (string)($_POST['mdp'] ?? '');
+        $delai = (int)($_POST['delai'] ?? 20);
+        $actif = ($_POST['actif'] ?? '') === '1';
+        if ($url !== '' && !optoplate_url_valide($url)) json_response(false, "Adresse invalide (https obligatoire) : par exemple https://reditfront.digimmat.ci/FR/external-api");
+        if (mb_strlen($util) > 120) json_response(false, 'Identifiant trop long.');
+        if (mb_strlen($mdp) > 200) json_response(false, 'Mot de passe trop long.');
+        if ($delai < 5 || $delai > 120) json_response(false, "Délai d'attente : entre 5 et 120 secondes.");
+        $avant = optoplate_config();
+        if ($actif && ($url === '' || $util === '' || ($mdp === '' && !$avant['mdp'])))
+            json_response(false, "Pour activer la connexion, renseignez l'adresse, l'identifiant et le mot de passe.");
+        db_begin();
+        try {
+            app_param_set('optoplate_url', $url, (int)$user['id']);
+            app_param_set('optoplate_utilisateur', $util, (int)$user['id']);
+            app_param_set('optoplate_delai', (string)$delai, (int)$user['id']);
+            app_param_set('optoplate_actif', $actif ? '1' : '0', (int)$user['id']);
+            if ($mdp !== '') app_param_set('optoplate_mdp', app_secret_chiffrer($mdp), (int)$user['id']);
+            audit_log($user['id'], 'UPDATE', 'app_parametres', 0,
+                "Connexion directe à OptoPlate : $url, identifiant « $util », " . ($actif ? 'active' : 'désactivée')
+                . ($mdp !== '' ? ', mot de passe changé' : ''));
+            db_commit();
+        } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        json_response(true, 'Réglages OptoPlate enregistrés.'
+            . ($actif ? ' Les recherches OptoPlate de l\'ERP passeront en direct, sans Brique.' : ''));
+    }
+
+    // ── OptoPlate en direct : tester ce qui est saisi (sans enregistrer).
+    //    Une recherche de bobine fictive : 401 = identifiants refusés ; toute
+    //    autre réponse (404, 200…) prouve que l'authentification passe.
+    if ($action === 'opto_tester') {
+        $enr = optoplate_config();
+        $mdp = (string)($_POST['mdp'] ?? '');
+        $c = [
+            'url'         => rtrim(trim((string)($_POST['url'] ?? $enr['url'])), '/'),
+            'utilisateur' => trim((string)($_POST['utilisateur'] ?? $enr['utilisateur'])),
+            'mdp'         => $mdp !== '' ? $mdp : (string)$enr['mdp'],
+            'delai'       => max(5, min(120, (int)($_POST['delai'] ?? $enr['delai']))),
+        ];
+        try {
+            $r = optoplate_get($c, optoplate_chemin('bobine', 'ERP-TEST-CONNEXION'));
+            $msg = "réponse HTTP {$r['code']} en {$r['duree_ms']} ms";
+        } catch (BriqueErreur $e) {
+            // Saisie invalide, pas de réponse ou identifiants refusés : échec.
+            // Toute autre erreur (ex. 500 sur cette bobine fictive) prouve que
+            // l'authentification passe.
+            if (in_array($e->getCode(), [-1, 0, 401], true)) json_response(false, $e->getMessage());
+            $msg = $e->getMessage();
+        }
+        $a_faire = !$enr['actif'] || $mdp !== '' || $c['url'] !== $enr['url'] || $c['utilisateur'] !== $enr['utilisateur'];
+        json_response(true, "Authentification OptoPlate acceptée ($msg)."
+            . ($a_faire ? ' Cochez « Connexion active » et cliquez sur Enregistrer pour que l\'ERP l\'utilise.' : ''));
+    }
+
+    // ── OptoPlate en direct : essai d'une recherche (connue ou chemin libre)
+    if ($action === 'opto_essai') {
+        $type   = (string)($_POST['type'] ?? '');
+        $valeur = (string)($_POST['valeur'] ?? '');
+        try {
+            if (($pb = optoplate_indisponible()) !== null) throw new BriqueErreur($pb);
+            $chemin = $type === 'chemin' ? optoplate_chemin_libre($valeur) : optoplate_chemin($type, $valeur);
+            $r = optoplate_get(optoplate_config(), $chemin);
+        } catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        audit_log($user['id'], 'READ', 'app_parametres', 0, "Essai OptoPlate direct : $chemin");
+        json_response(true, ($r['trouve'] ? "Réponse reçue (HTTP {$r['code']})" : 'Rien ne correspond (404)') . " en {$r['duree_ms']} ms.",
+            ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null]);
+    }
     json_response(false, 'Action inconnue.');
 }
 
+$o = $pret ? optoplate_config() : ['actif' => false, 'url' => '', 'utilisateur' => '', 'mdp' => '', 'delai' => 20];
 $c   = $pret ? brique_config() : ['actif' => false, 'url' => '', 'utilisateur' => '', 'mdp' => '', 'delai' => 20];
 $mdp_illisible = $pret && $c['mdp'] === null;
 $maj = $pret ? db_fetch_one(
@@ -186,16 +257,64 @@ include __DIR__ . '/../../templates/header.php';
   </div>
 </div>
 
+<div class="card" style="margin-top:18px">
+  <div class="card-header"><h3><i class="ph ph-film-strip" aria-hidden="true"></i> OptoPlate en direct</h3></div>
+  <div class="rg-ligne">
+    <div class="rg-texte">
+      <h4>Sans passer par Brique
+        <span class="rg-etat <?= $o['actif'] ? 'on' : 'off' ?>"><?= $o['actif'] ? 'Active' : 'Désactivée' ?></span></h4>
+      Brique relaie les recherches OptoPlate (bobines, consommables). Si ce relais est en panne, l'ERP peut interroger l'API externe d'OptoPlate lui-même, en lecture seule.
+      <div class="rg-aide" style="margin-top:8px">Active, cette voie remplace Brique pour les recherches OptoPlate de l'ERP. Le serveur d'OptoPlate est protégé par un identifiant et un mot de passe (authentification Basic), demandés à l'équipe OptoPlate. Le mot de passe est chiffré en base et n'est jamais réaffiché.</div>
+    </div>
+    <form class="rg-form" onsubmit="enregistrerOpto(event)" autocomplete="off">
+      <div>
+        <label for="oUrl">Adresse de l'API externe</label>
+        <input type="url" id="oUrl" class="form-control" value="<?= h($o['url']) ?>" placeholder="https://reditfront.digimmat.ci/FR/external-api" <?= $pret ? '' : 'disabled' ?>>
+      </div>
+      <div>
+        <label for="oUtil">Identifiant</label>
+        <input type="text" id="oUtil" class="form-control" value="<?= h($o['utilisateur']) ?>" autocomplete="off" <?= $pret ? '' : 'disabled' ?>>
+      </div>
+      <div>
+        <label for="oMdp">Mot de passe</label>
+        <input type="password" id="oMdp" class="form-control" autocomplete="new-password"
+               placeholder="<?= $o['mdp'] ? 'Enregistré : laisser vide pour le garder' : 'Aucun mot de passe enregistré' ?>" <?= $pret ? '' : 'disabled' ?>>
+        <?php if ($pret && $o['mdp'] === null): ?>
+        <div class="rg-aide" style="color:#b91c1c">Le mot de passe enregistré ne se lit plus (clé de chiffrement changée) : ressaisissez-le.</div>
+        <?php endif; ?>
+      </div>
+      <div style="display:flex;gap:16px;align-items:end;flex-wrap:wrap">
+        <div>
+          <label for="oDelai">Délai d'attente (s)</label>
+          <input type="number" id="oDelai" class="form-control" value="<?= (int)$o['delai'] ?>" min="5" max="120" style="width:110px" <?= $pret ? '' : 'disabled' ?>>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:600;margin-bottom:10px;cursor:pointer">
+          <input type="checkbox" id="oActif" <?= $o['actif'] ? 'checked' : '' ?> <?= $pret ? '' : 'disabled' ?>> Connexion active
+        </label>
+      </div>
+      <?php if ($pret): ?>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button type="submit" class="btn btn-primary"><i class="ph ph-floppy-disk" aria-hidden="true"></i> Enregistrer</button>
+        <button type="button" class="btn btn-secondary" onclick="testerOpto(this)"><i class="ph ph-plugs" aria-hidden="true"></i> Tester la connexion</button>
+      </div>
+      <?php endif; ?>
+      <div id="resOpto" class="rg-res" role="status" aria-live="polite"></div>
+    </form>
+  </div>
+</div>
+
 <?php if ($pret): ?>
 <div class="card" style="margin-top:18px">
   <div class="card-header"><h3><i class="ph ph-magnifying-glass" aria-hidden="true"></i> Essai d'une consultation</h3></div>
   <div style="padding:18px">
-    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Interroge Brique comme le fera l'ERP et affiche la réponse telle quelle. Elle peut contenir des données personnelles : ne la partagez qu'avec qui doit la voir.</div>
+    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Interroge Brique (ou OptoPlate en direct) comme le fera l'ERP et affiche la réponse telle quelle. Elle peut contenir des données personnelles : ne la partagez qu'avec qui doit la voir.
+      Source « optoplate (direct) », recherche « chemin » : un chemin libre après l'adresse réglée, par exemple <code>consumables/bobine/H9913-12-1-B-69</code>.</div>
     <form class="rg-essai" onsubmit="essaiBrique(event)">
       <div>
         <label for="eSource" style="font-size:12.5px;font-weight:700;color:var(--navy)">Source</label>
         <select id="eSource" class="form-control" onchange="majTypes()">
           <?php foreach (array_keys(BRIQUE_SOURCES) as $s): ?><option value="<?= h($s) ?>"><?= h($s) ?></option><?php endforeach; ?>
+          <option value="optoplate_direct">optoplate (direct)</option>
         </select>
       </div>
       <div>
@@ -204,7 +323,7 @@ include __DIR__ . '/../../templates/header.php';
       </div>
       <div>
         <label for="eValeur" style="font-size:12.5px;font-weight:700;color:var(--navy)">Valeur</label>
-        <input type="text" id="eValeur" class="form-control" maxlength="100" placeholder="N° de bobine, code, chrono, VIN, immatriculation…" required>
+        <input type="text" id="eValeur" class="form-control" maxlength="200" placeholder="N° de bobine, code, chrono, VIN, immatriculation…" required>
       </div>
       <button type="submit" class="btn btn-primary" id="eBtn"><i class="ph ph-paper-plane-tilt" aria-hidden="true"></i> Interroger</button>
     </form>
@@ -221,7 +340,7 @@ include __DIR__ . '/../../templates/header.php';
 <?php endif; ?>
 
 <script>
-const BRIQUE_SOURCES = <?= json_encode(BRIQUE_SOURCES) ?>;
+const BRIQUE_SOURCES = <?= json_encode(BRIQUE_SOURCES + ['optoplate_direct' => array_merge(array_keys(OPTOPLATE_CHEMINS), ['chemin'])]) ?>;
 let dernierJson = '', dernierNom = '';
 
 function appel(donnees) {
@@ -262,6 +381,27 @@ async function testerBrique(btn) {
   btn.disabled = false;
   resultat('resBrique', d);
 }
+function saisieOpto() {
+  return {
+    url: document.getElementById('oUrl').value,
+    utilisateur: document.getElementById('oUtil').value,
+    mdp: document.getElementById('oMdp').value,
+    delai: document.getElementById('oDelai').value,
+  };
+}
+async function enregistrerOpto(e) {
+  e.preventDefault();
+  const d = await appel({action: 'opto_enregistrer', ...saisieOpto(), actif: document.getElementById('oActif').checked ? '1' : '0'});
+  resultat('resOpto', d);
+  if (d.success) { document.getElementById('oMdp').value = ''; setTimeout(() => location.reload(), 1500); }
+}
+async function testerOpto(btn) {
+  btn.disabled = true;
+  resultat('resOpto', {success: true, message: 'Connexion en cours…'});
+  const d = await appel({action: 'opto_tester', ...saisieOpto()});
+  btn.disabled = false;
+  resultat('resOpto', d);
+}
 function majTypes() {
   const s = document.getElementById('eSource').value;
   document.getElementById('eType').innerHTML = (BRIQUE_SOURCES[s] || []).map(t => `<option value="${t}">${t}</option>`).join('');
@@ -271,9 +411,10 @@ async function essaiBrique(e) {
   const btn = document.getElementById('eBtn'), source = document.getElementById('eSource').value,
         type = document.getElementById('eType').value, valeur = document.getElementById('eValeur').value.trim();
   btn.disabled = true;
-  resultat('resEssai', {success: true, message: 'Interrogation de Brique…'});
+  const direct = source === 'optoplate_direct';
+  resultat('resEssai', {success: true, message: direct ? 'Interrogation d\'OptoPlate…' : 'Interrogation de Brique…'});
   document.getElementById('blocJson').style.display = 'none';
-  const d = await appel({action: 'brique_essai', source, type, valeur});
+  const d = await appel(direct ? {action: 'opto_essai', type, valeur} : {action: 'brique_essai', source, type, valeur});
   btn.disabled = false;
   resultat('resEssai', d);
   if (!d.success || !d.data) return;
