@@ -474,6 +474,9 @@ function _groupes_def(): array {
                  'url'=>'pages/admin/sites.php','active_keys'=>['sites']],
                 ['label'=>'Départements',  'icon'=>'ph-tree-structure',
                  'url'=>'pages/admin/departements.php','active_keys'=>['departements']],
+                ['label'=>'Réglages',      'icon'=>'ph-gear-six',
+                 'url'=>'pages/admin/reglages.php','active_keys'=>['reglages'],
+                 'roles_include'=>['admin','superadmin']],
             ],
         ],
     ];

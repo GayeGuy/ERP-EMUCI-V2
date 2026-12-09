@@ -87,6 +87,7 @@ migration_tracabilite_endommagements.sql
 migration_observations_suivi.sql
 migration_referentiels_capacites.sql
 migration_preferences_affichage.sql
+migration_app_parametres.sql
 "
 
 for f in $FICHIERS; do

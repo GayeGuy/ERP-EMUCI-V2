@@ -1,0 +1,280 @@
+<?php
+// ============================================================
+//  pages/admin/reglages.php — Réglages de l'application
+//  (sql/migration_app_parametres.sql). Premier réglage : la connexion à
+//  Brique (includes/brique.php) — adresse, compte de service, test de
+//  connexion et essai de consultation, réponse brute affichée.
+// ============================================================
+require_once __DIR__ . '/../../includes/db.php';
+require_once __DIR__ . '/../../includes/session.php';
+require_once __DIR__ . '/../../includes/audit.php';
+require_once __DIR__ . '/../../includes/helpers.php';
+require_once __DIR__ . '/../../includes/notifications.php';
+require_once __DIR__ . '/../../includes/brique.php';
+
+require_auth();
+
+$user = current_user();
+// Réservé aux administrateurs : ces réglages valent pour toute l'application.
+if (!in_array($user['role_slug'] ?? '', ['admin', 'superadmin'], true)) {
+    http_response_code(403);
+    include __DIR__ . '/../../templates/403.php';
+    exit;
+}
+$page_title  = 'Réglages';
+$active_page = 'reglages';
+$pret        = app_parametres_pret();
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
+    header('Content-Type: application/json');
+    if (!$pret) json_response(false, "La migration des réglages (sql/migration_app_parametres.sql) n'est pas jouée sur cette base.");
+    $action = $_POST['action'] ?? '';
+
+    // ── Enregistrer la connexion à Brique
+    if ($action === 'brique_enregistrer') {
+        $url   = rtrim(trim((string)($_POST['url'] ?? '')), '/');
+        $util  = trim((string)($_POST['utilisateur'] ?? ''));
+        $mdp   = (string)($_POST['mdp'] ?? '');
+        $delai = (int)($_POST['delai'] ?? 20);
+        $actif = ($_POST['actif'] ?? '') === '1';
+        if ($url !== '' && !brique_url_valide($url)) json_response(false, "Adresse invalide : par exemple https://rbadd.digimmat.ci");
+        if (mb_strlen($util) > 120) json_response(false, 'Identifiant trop long.');
+        if (mb_strlen($mdp) > 200) json_response(false, 'Mot de passe trop long.');
+        if ($delai < 5 || $delai > 120) json_response(false, "Délai d'attente : entre 5 et 120 secondes.");
+        $avant = brique_config();
+        if ($actif && ($url === '' || $util === '' || ($mdp === '' && !$avant['mdp'])))
+            json_response(false, "Pour activer la connexion, renseignez l'adresse, l'identifiant et le mot de passe.");
+        db_begin();
+        try {
+            app_param_set('brique_url', $url, (int)$user['id']);
+            app_param_set('brique_utilisateur', $util, (int)$user['id']);
+            app_param_set('brique_delai', (string)$delai, (int)$user['id']);
+            app_param_set('brique_actif', $actif ? '1' : '0', (int)$user['id']);
+            // Mot de passe laissé vide : on garde celui enregistré.
+            if ($mdp !== '') app_param_set('brique_mdp', app_secret_chiffrer($mdp), (int)$user['id']);
+            // Compte ou adresse changés : le jeton en cours ne vaut plus.
+            if ($mdp !== '' || $url !== $avant['url'] || $util !== $avant['utilisateur']) {
+                app_param_set('brique_jeton', '', null);
+                app_param_set('brique_jeton_exp', '0', null);
+            }
+            audit_log($user['id'], 'UPDATE', 'app_parametres', 0,
+                "Connexion à Brique : $url, compte « $util », " . ($actif ? 'active' : 'désactivée')
+                . ($mdp !== '' ? ', mot de passe changé' : ''));
+            db_commit();
+        } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        json_response(true, 'Réglages Brique enregistrés.' . ($actif ? ' Testez la connexion.' : ''));
+    }
+
+    // ── Tester la connexion : nouvelle authentification, sans jeton gardé
+    if ($action === 'brique_tester') {
+        try {
+            $j = brique_jeton(true);
+        } catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        json_response(true, 'Connexion à Brique réussie : jeton valable jusqu\'au ' . date('d/m/Y à H:i', $j['expire']) . '.');
+    }
+
+    // ── Essai d'une consultation : réponse brute, pour voir ce que Brique renvoie
+    if ($action === 'brique_essai') {
+        $source = (string)($_POST['source'] ?? '');
+        $type   = (string)($_POST['type'] ?? '');
+        $valeur = (string)($_POST['valeur'] ?? '');
+        try {
+            $r = brique_consulter($source, $type, $valeur);
+        } catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        audit_log($user['id'], 'READ', 'app_parametres', 0, "Essai Brique : $source / $type / " . mb_substr(trim($valeur), 0, 100));
+        json_response(true, $r['trouve'] ? "Réponse reçue en {$r['duree_ms']} ms." : "Rien ne correspond (404), réponse en {$r['duree_ms']} ms.",
+            ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null]);
+    }
+    json_response(false, 'Action inconnue.');
+}
+
+$c   = $pret ? brique_config() : ['actif' => false, 'url' => '', 'utilisateur' => '', 'mdp' => '', 'delai' => 20];
+$mdp_illisible = $pret && $c['mdp'] === null;
+$maj = $pret ? db_fetch_one(
+    "SELECT MAX(p.modifie_le) AS le, (SELECT u.prenom || ' ' || u.nom FROM app_parametres q JOIN users u ON u.id = q.modifie_par
+                                    WHERE q.cle LIKE 'brique\\_%' AND q.modifie_par IS NOT NULL ORDER BY q.modifie_le DESC LIMIT 1) AS par
+       FROM app_parametres p WHERE p.cle LIKE 'brique\\_%' AND p.modifie_par IS NOT NULL") : null;
+$jeton_exp = $pret ? (int)app_param('brique_jeton_exp') : 0;
+
+include __DIR__ . '/../../templates/header.php';
+?>
+<style>
+.rg-ligne{display:flex;gap:24px;align-items:flex-start;flex-wrap:wrap;padding:18px}
+.rg-texte{flex:1;min-width:280px;max-width:62ch;font-size:13.5px;line-height:1.55;color:#334155}
+.rg-texte h4{font-size:15px;margin:0 0 6px;color:var(--navy);display:flex;gap:8px;align-items:center}
+.rg-etat{font-size:12px;font-weight:700;padding:3px 10px;border-radius:12px;white-space:nowrap}
+.rg-etat.on{background:#d5f5e3;color:#1e8449}
+.rg-etat.off{background:#fef3c7;color:#92400e}
+.rg-form{flex:1;min-width:300px;max-width:520px;display:grid;gap:12px}
+.rg-form label{font-size:12.5px;font-weight:700;color:var(--navy);display:block;margin-bottom:4px}
+.rg-aide{font-size:12px;color:#64748b;margin-top:3px}
+.rg-alerte{border-radius:10px;padding:12px 16px;margin-bottom:14px;font-size:13px;background:#fdedec;color:#922b21;border:1px solid #f5b7b1}
+.rg-res{margin-top:12px;font-size:13px;border-radius:9px;padding:10px 12px;display:none}
+.rg-res.ok{display:block;background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
+.rg-res.ko{display:block;background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+.rg-json{max-height:460px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:9px;padding:12px;font-size:12px;line-height:1.45;white-space:pre;margin-top:10px}
+.rg-essai{display:grid;grid-template-columns:160px 170px 1fr auto;gap:10px;align-items:end}
+@media (max-width:760px){.rg-essai{grid-template-columns:1fr 1fr}}
+</style>
+
+<?php if (!$pret): ?>
+<div class="rg-alerte"><i class="ph ph-warning" aria-hidden="true"></i>
+  La migration des réglages (<code>sql/migration_app_parametres.sql</code>) n'est pas jouée sur cette base : les réglages gardent leur valeur par défaut et la connexion à Brique reste désactivée.</div>
+<?php endif; ?>
+
+<div class="card">
+  <div class="card-header"><h3><i class="ph ph-plugs-connected" aria-hidden="true"></i> Connexion à Brique</h3></div>
+  <div class="rg-ligne">
+    <div class="rg-texte">
+      <h4>Consultations Brique
+        <span class="rg-etat <?= $c['actif'] ? 'on' : 'off' ?>"><?= $c['actif'] ? 'Active' : 'Désactivée' ?></span></h4>
+      L'ERP interroge Brique en lecture seule : bobines et consommables (OptoPlate, Optotrace), véhicules par chrono, VIN ou immatriculation (CGI, Brique, OptoPlate). Il ne crée jamais de plaque.
+      <div class="rg-aide" style="margin-top:8px">Utilisez un compte de service dédié à l'ERP, sans les rôles de création de plaques. Le mot de passe est chiffré en base et n'est jamais réaffiché.</div>
+      <?php if ($maj && $maj['le']): ?>
+      <div class="rg-aide">Modifié le <?= h(fmt_datetime($maj['le'])) ?> par <?= h($maj['par'] ?? '—') ?></div>
+      <?php endif; ?>
+      <?php if ($jeton_exp > time()): ?>
+      <div class="rg-aide">Connecté : jeton valable jusqu'au <?= h(date('d/m/Y à H:i', $jeton_exp)) ?></div>
+      <?php endif; ?>
+    </div>
+    <form class="rg-form" id="formBrique" onsubmit="enregistrerBrique(event)" autocomplete="off">
+      <div>
+        <label for="bUrl">Adresse de Brique</label>
+        <input type="url" id="bUrl" class="form-control" value="<?= h($c['url']) ?>" placeholder="https://rbadd.digimmat.ci" <?= $pret ? '' : 'disabled' ?>>
+      </div>
+      <div>
+        <label for="bUtil">Identifiant du compte de service</label>
+        <input type="text" id="bUtil" class="form-control" value="<?= h($c['utilisateur']) ?>" autocomplete="off" <?= $pret ? '' : 'disabled' ?>>
+      </div>
+      <div>
+        <label for="bMdp">Mot de passe</label>
+        <input type="password" id="bMdp" class="form-control" autocomplete="new-password"
+               placeholder="<?= $c['mdp'] ? 'Enregistré : laisser vide pour le garder' : 'Aucun mot de passe enregistré' ?>" <?= $pret ? '' : 'disabled' ?>>
+        <?php if ($mdp_illisible): ?>
+        <div class="rg-aide" style="color:#b91c1c">Le mot de passe enregistré ne se lit plus (clé de chiffrement changée) : ressaisissez-le.</div>
+        <?php endif; ?>
+      </div>
+      <div style="display:flex;gap:16px;align-items:end;flex-wrap:wrap">
+        <div>
+          <label for="bDelai">Délai d'attente (s)</label>
+          <input type="number" id="bDelai" class="form-control" value="<?= (int)$c['delai'] ?>" min="5" max="120" style="width:110px" <?= $pret ? '' : 'disabled' ?>>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:600;margin-bottom:10px;cursor:pointer">
+          <input type="checkbox" id="bActif" <?= $c['actif'] ? 'checked' : '' ?> <?= $pret ? '' : 'disabled' ?>> Connexion active
+        </label>
+      </div>
+      <?php if ($pret): ?>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button type="submit" class="btn btn-primary"><i class="ph ph-floppy-disk" aria-hidden="true"></i> Enregistrer</button>
+        <button type="button" class="btn btn-secondary" onclick="testerBrique(this)"><i class="ph ph-plugs" aria-hidden="true"></i> Tester la connexion</button>
+      </div>
+      <?php endif; ?>
+      <div id="resBrique" class="rg-res" role="status" aria-live="polite"></div>
+    </form>
+  </div>
+</div>
+
+<?php if ($pret): ?>
+<div class="card" style="margin-top:18px">
+  <div class="card-header"><h3><i class="ph ph-magnifying-glass" aria-hidden="true"></i> Essai d'une consultation</h3></div>
+  <div style="padding:18px">
+    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Interroge Brique comme le fera l'ERP et affiche la réponse telle quelle. Elle peut contenir des données personnelles : ne la partagez qu'avec qui doit la voir.</div>
+    <form class="rg-essai" onsubmit="essaiBrique(event)">
+      <div>
+        <label for="eSource" style="font-size:12.5px;font-weight:700;color:var(--navy)">Source</label>
+        <select id="eSource" class="form-control" onchange="majTypes()">
+          <?php foreach (array_keys(BRIQUE_SOURCES) as $s): ?><option value="<?= h($s) ?>"><?= h($s) ?></option><?php endforeach; ?>
+        </select>
+      </div>
+      <div>
+        <label for="eType" style="font-size:12.5px;font-weight:700;color:var(--navy)">Recherche par</label>
+        <select id="eType" class="form-control"></select>
+      </div>
+      <div>
+        <label for="eValeur" style="font-size:12.5px;font-weight:700;color:var(--navy)">Valeur</label>
+        <input type="text" id="eValeur" class="form-control" maxlength="100" placeholder="N° de bobine, code, chrono, VIN, immatriculation…" required>
+      </div>
+      <button type="submit" class="btn btn-primary" id="eBtn"><i class="ph ph-paper-plane-tilt" aria-hidden="true"></i> Interroger</button>
+    </form>
+    <div id="resEssai" class="rg-res" role="status" aria-live="polite"></div>
+    <div id="blocJson" style="display:none">
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="copierJson()"><i class="ph ph-copy" aria-hidden="true"></i> Copier</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="telechargerJson()"><i class="ph ph-download-simple" aria-hidden="true"></i> Télécharger (.json)</button>
+      </div>
+      <pre id="sortieJson" class="rg-json"></pre>
+    </div>
+  </div>
+</div>
+<?php endif; ?>
+
+<script>
+const BRIQUE_SOURCES = <?= json_encode(BRIQUE_SOURCES) ?>;
+let dernierJson = '', dernierNom = '';
+
+function appel(donnees) {
+  const fd = new FormData();
+  Object.entries(donnees).forEach(([k, v]) => fd.append(k, v));
+  return fetch(window.location.pathname, {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}, body: fd})
+    .then(r => r.json())
+    .catch(() => ({success: false, message: 'Erreur réseau.'}));
+}
+function resultat(id, d) {
+  const el = document.getElementById(id);
+  el.className = 'rg-res ' + (d.success ? 'ok' : 'ko');
+  el.textContent = d.message || (d.success ? 'Fait.' : 'Échec.');
+}
+async function enregistrerBrique(e) {
+  e.preventDefault();
+  const d = await appel({
+    action: 'brique_enregistrer',
+    url: document.getElementById('bUrl').value,
+    utilisateur: document.getElementById('bUtil').value,
+    mdp: document.getElementById('bMdp').value,
+    delai: document.getElementById('bDelai').value,
+    actif: document.getElementById('bActif').checked ? '1' : '0',
+  });
+  resultat('resBrique', d);
+  if (d.success) { document.getElementById('bMdp').value = ''; setTimeout(() => location.reload(), 1200); }
+}
+async function testerBrique(btn) {
+  btn.disabled = true;
+  resultat('resBrique', {success: true, message: 'Connexion en cours…'});
+  const d = await appel({action: 'brique_tester'});
+  btn.disabled = false;
+  resultat('resBrique', d);
+}
+function majTypes() {
+  const s = document.getElementById('eSource').value;
+  document.getElementById('eType').innerHTML = (BRIQUE_SOURCES[s] || []).map(t => `<option value="${t}">${t}</option>`).join('');
+}
+async function essaiBrique(e) {
+  e.preventDefault();
+  const btn = document.getElementById('eBtn'), source = document.getElementById('eSource').value,
+        type = document.getElementById('eType').value, valeur = document.getElementById('eValeur').value.trim();
+  btn.disabled = true;
+  resultat('resEssai', {success: true, message: 'Interrogation de Brique…'});
+  document.getElementById('blocJson').style.display = 'none';
+  const d = await appel({action: 'brique_essai', source, type, valeur});
+  btn.disabled = false;
+  resultat('resEssai', d);
+  if (!d.success || !d.data) return;
+  dernierJson = d.data.donnees !== null ? JSON.stringify(d.data.donnees, null, 2) : (d.data.brut || '');
+  dernierNom  = `brique_${source}_${type}_${valeur.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
+  document.getElementById('sortieJson').textContent = dernierJson || '(réponse vide)';
+  document.getElementById('blocJson').style.display = '';
+}
+function copierJson() {
+  navigator.clipboard.writeText(dernierJson).then(() => resultat('resEssai', {success: true, message: 'Réponse copiée.'}));
+}
+function telechargerJson() {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([dernierJson], {type: 'application/json'}));
+  a.download = dernierNom;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+if (document.getElementById('eSource')) majTypes();
+</script>
+
+<?php include __DIR__ . '/../../templates/footer.php'; ?>
