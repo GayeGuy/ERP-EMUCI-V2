@@ -65,12 +65,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         json_response(true, 'Réglages Brique enregistrés.' . ($actif ? ' Testez la connexion.' : ''));
     }
 
-    // ── Tester la connexion : nouvelle authentification, sans jeton gardé
+    // ── Tester la connexion avec ce qui est saisi dans le formulaire (mot de
+    //    passe enregistré si le champ est vide), active ou non, sans rien
+    //    enregistrer.
     if ($action === 'brique_tester') {
+        $enr = brique_config();
+        $mdp = (string)($_POST['mdp'] ?? '');
+        $c = [
+            'url'         => rtrim(trim((string)($_POST['url'] ?? $enr['url'])), '/'),
+            'utilisateur' => trim((string)($_POST['utilisateur'] ?? $enr['utilisateur'])),
+            'mdp'         => $mdp !== '' ? $mdp : (string)$enr['mdp'],
+            'delai'       => max(5, min(120, (int)($_POST['delai'] ?? $enr['delai']))),
+        ];
         try {
-            $j = brique_jeton(true);
+            $j = brique_authentifier($c);
         } catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
-        json_response(true, 'Connexion à Brique réussie : jeton valable jusqu\'au ' . date('d/m/Y à H:i', $j['expire']) . '.');
+        $a_faire = !$enr['actif'] || $mdp !== '' || $c['url'] !== $enr['url'] || $c['utilisateur'] !== $enr['utilisateur'];
+        json_response(true, 'Connexion à Brique réussie : jeton valable jusqu\'au ' . date('d/m/Y à H:i', $j['expire']) . '.'
+            . ($a_faire ? ' Cochez « Connexion active » et cliquez sur Enregistrer pour que l\'ERP l\'utilise.' : ''));
     }
 
     // ── Essai d'une consultation : réponse brute, pour voir ce que Brique renvoie
@@ -240,7 +252,13 @@ async function enregistrerBrique(e) {
 async function testerBrique(btn) {
   btn.disabled = true;
   resultat('resBrique', {success: true, message: 'Connexion en cours…'});
-  const d = await appel({action: 'brique_tester'});
+  const d = await appel({
+    action: 'brique_tester',
+    url: document.getElementById('bUrl').value,
+    utilisateur: document.getElementById('bUtil').value,
+    mdp: document.getElementById('bMdp').value,
+    delai: document.getElementById('bDelai').value,
+  });
   btn.disabled = false;
   resultat('resBrique', d);
 }

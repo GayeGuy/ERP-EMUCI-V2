@@ -94,18 +94,13 @@ function brique_message(string $corps): string {
 }
 
 /**
- * Jeton de connexion valide (gardé, ou obtenu par POST /auth/jwt).
- * $forcer : ignore le jeton gardé (après un refus 401).
- * Renvoie ['jeton' => string, 'expire' => int (horodatage)].
+ * Authentification POST /auth/jwt avec la configuration $c (url,
+ * utilisateur, mdp, delai) — enregistrée ou seulement saisie (test depuis
+ * Réglages). Ne garde rien. Renvoie ['jeton' => string, 'expire' => int].
  */
-function brique_jeton(bool $forcer = false): array {
-    if (!$forcer) {
-        $j   = app_secret_dechiffrer(app_param('brique_jeton'));
-        $exp = (int)app_param('brique_jeton_exp');
-        if ($j && $exp > time() + 60) return ['jeton' => $j, 'expire' => $exp];
-    }
-    if (($pb = brique_indisponible()) !== null) throw new BriqueErreur($pb);
-    $c = brique_config();
+function brique_authentifier(array $c): array {
+    if ($c['url'] === '' || !brique_url_valide($c['url'])) throw new BriqueErreur("Adresse de Brique invalide : par exemple https://rbadd.digimmat.ci");
+    if ($c['utilisateur'] === '' || (string)$c['mdp'] === '') throw new BriqueErreur("Renseignez l'identifiant et le mot de passe du compte de service.");
     $r = brique_http('POST', $c['url'] . '/auth/jwt', ['username' => $c['utilisateur'], 'password' => $c['mdp']], null, $c['delai']);
     if ($r['erreur'] !== null) throw new BriqueErreur("Brique ne répond pas ({$r['erreur']}).");
     $d = json_decode($r['corps'], true);
@@ -116,9 +111,26 @@ function brique_jeton(bool $forcer = false): array {
     }
     // expiresIn est en millisecondes ; sans lui, une heure.
     $exp = time() + (isset($d['expiresIn']) && is_numeric($d['expiresIn']) ? intdiv((int)$d['expiresIn'], 1000) : 3600);
-    app_param_set('brique_jeton', app_secret_chiffrer($d['token']), null);
-    app_param_set('brique_jeton_exp', (string)$exp, null);
     return ['jeton' => $d['token'], 'expire' => $exp];
+}
+
+/**
+ * Jeton de connexion valide pour la configuration enregistrée (gardé, ou
+ * obtenu par brique_authentifier puis gardé chiffré).
+ * $forcer : ignore le jeton gardé (après un refus 401).
+ * Renvoie ['jeton' => string, 'expire' => int (horodatage)].
+ */
+function brique_jeton(bool $forcer = false): array {
+    if (!$forcer) {
+        $j   = app_secret_dechiffrer(app_param('brique_jeton'));
+        $exp = (int)app_param('brique_jeton_exp');
+        if ($j && $exp > time() + 60) return ['jeton' => $j, 'expire' => $exp];
+    }
+    if (($pb = brique_indisponible()) !== null) throw new BriqueErreur($pb);
+    $j = brique_authentifier(brique_config());
+    app_param_set('brique_jeton', app_secret_chiffrer($j['jeton']), null);
+    app_param_set('brique_jeton_exp', (string)$j['expire'], null);
+    return $j;
 }
 
 /**
