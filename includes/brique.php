@@ -158,6 +158,15 @@ function brique_consulter(string $source, string $type, string $valeur): array {
         $r = brique_http('GET', $url, null, brique_jeton(true)['jeton'], $c['delai']);
     if ($r['erreur'] !== null) throw new BriqueErreur("Brique ne répond pas ({$r['erreur']}).");
     $d = json_decode($r['corps'], true);
+    // Brique relaie un « rien trouvé » de la source en HTTP 500, avec
+    // {"exception":"ResponseStatusException","error":"404 NOT_FOUND \"Aucun dossier CGI trouvé\""}
+    // (constaté le 10/12/2026) : c'est un 404, pas une panne.
+    if ($r['code'] === 500 && is_array($d) && is_string($d['error'] ?? null) && str_starts_with($d['error'], '404'))
+        $r['code'] = 404;
+    // Page HTML (connexion de Brique) au lieu de JSON : erreur de Brique
+    // présentée comme une réussite, à ne pas prendre pour un résultat.
+    if ($r['code'] === 200 && $d === null && trim($r['corps']) !== '' && trim($r['corps']) !== 'null')
+        throw new BriqueErreur('Brique a renvoyé une page web au lieu de données : erreur de son côté sur cette recherche.');
     switch ($r['code']) {
         case 200: return ['trouve' => true,  'donnees' => $d, 'brut' => $r['corps'], 'code' => 200, 'duree_ms' => $r['duree_ms']];
         case 404: return ['trouve' => false, 'donnees' => $d, 'brut' => $r['corps'], 'code' => 404, 'duree_ms' => $r['duree_ms']];
