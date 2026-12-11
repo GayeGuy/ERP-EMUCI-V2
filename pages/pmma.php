@@ -1284,8 +1284,20 @@ include __DIR__ . '/../templates/header.php';
 
       <?php if ($pmc_ok): ?>
       <div id="eBlocCartons" hidden>
-        <p style="font-size:12.5px;color:#475569;margin:0 0 12px">Scannez le premier et le dernier carton de la livraison : tous les numéros entre les deux sont enregistrés.
-          Le type et la quantité se lisent dans le numéro (FA-<strong>D50</strong>-1226-0001 : PMMA de série D, 50 unités).</p>
+        <p style="font-size:12.5px;color:#475569;margin:0 0 6px">Scannez le premier et le dernier carton de la livraison : tous les numéros entre les deux sont enregistrés.
+          La lettre donne le type et le nombre la quantité du carton : FA-<strong>B25</strong>-1226-0001 = PMMA de série B, 25 unités.</p>
+        <?php
+          // Séries reconnues : celles des types actifs du catalogue.
+          $pmc_series = [];
+          foreach ($catalogue_pmma as $code => $t)
+              if (trim((string)($t['serie'] ?? '')) !== '') $pmc_series[strtoupper(trim($t['serie']))][] = $code;
+          ksort($pmc_series);
+        ?>
+        <p style="font-size:12px;color:#475569;margin:0 0 12px">
+          <?php if ($pmc_series): ?>Séries reconnues :
+            <?php $i = 0; foreach ($pmc_series as $lettre => $codes): ?><?= $i++ ? ' · ' : '' ?><strong><?= h($lettre) ?></strong> <?= h(implode(', ', $codes)) ?><?php endforeach; ?>.
+          <?php else: ?>Aucune série renseignée au catalogue (Administration → Référentiels opérations) : les numéros ne seront pas reconnus.<?php endif; ?>
+        </p>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
           <div class="form-group"><label for="cPremier">Premier carton *</label>
             <input class="form-control" id="cPremier" placeholder="FA-D50-1226-0001" autocomplete="off" style="font-family:monospace" oninput="cartonsModifies()"
