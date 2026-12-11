@@ -420,6 +420,13 @@ if ($pmc_ok) {
            FROM pmma_cartons k WHERE k.statut IN ('en_stock','en_utilisation')
           GROUP BY k.site_id, k.type_pmma") as $r)
         $pmc_stock[(int)$r['site_id']][$r['type_pmma']] = array_map('intval', $r);
+    // Cartons scellés par contenance (un D50 = 50 u) : « ≈ 4 carton(s) de 50 ».
+    foreach (db_fetch_all(
+        "SELECT k.site_id, k.type_pmma, k.quantite, COUNT(*) AS nb,
+                SUM(CASE WHEN NOT (" . pmc_sql_libre('k') . ") THEN 1 ELSE 0 END) AS reserves
+           FROM pmma_cartons k WHERE k.statut = 'en_stock'
+          GROUP BY k.site_id, k.type_pmma, k.quantite ORDER BY k.quantite DESC") as $r)
+        $pmc_stock[(int)$r['site_id']][$r['type_pmma']]['tailles'][(int)$r['quantite']] = ['nb' => (int)$r['nb'], 'reserves' => (int)$r['reserves']];
     // Un site dont les cartons sont tous épuisés ou partis reste suivi en
     // cartons numérotés : son reste s'affiche « sans numéro », pas en estimation.
     foreach (db_fetch_all("SELECT DISTINCT site_id, type_pmma FROM pmma_cartons WHERE site_id IS NOT NULL") as $r)
@@ -431,20 +438,26 @@ function pmma_cartons_catalogue(int $unites, int $cap, bool $compact): string {
     return $compact ? "$nb carton(s)" . ($r ? "+$r" : '') : "≈ $nb carton(s)" . ($r ? " + $r u." : '');
 }
 /**
- * Ligne sous la quantité d'un site × type. Les cartons numérotés (ex. D50,
- * 50 unités) sont comptés à part ; le reste du stock, sans numéro, garde la
- * règle d'origine : cartons de la capacité du catalogue (25 pour le Type D).
+ * Lignes sous la quantité d'un site × type. Les cartons numérotés (D50 :
+ * 50 unités, avec code) et les cartons du catalogue sans code (25 pour le
+ * Type D) sont deux sortes distinctes : une ligne chacune.
  */
-function pmma_detail_cartons(array $pmc_stock, int $site_id, string $type, int $quantite, int $cap, bool $compact): string {
+function pmma_detail_cartons(array $pmc_stock, int $site_id, string $type, int $quantite, int $cap, bool $compact): array {
     $d = $pmc_stock[$site_id][$type] ?? null;
-    if (!$d) return pmma_cartons_catalogue($quantite, $cap, $compact);
+    if (!$d) return [pmma_cartons_catalogue($quantite, $cap, $compact)];
     $sans_num = max(0, $quantite - $d['u_scelles'] - $d['reste_ouverts']);
-    $parts = [];
-    if ($d['scelles']) $parts[] = $d['scelles'] . ' numéroté' . ($d['scelles'] > 1 ? 's' : '') . ($compact ? '' : " scellé" . ($d['scelles'] > 1 ? 's' : '') . " ({$d['u_scelles']} u)")
-                                  . ($d['reserves'] ? ', dont ' . $d['reserves'] . ' réservé' . ($d['reserves'] > 1 ? 's' : '') : '');
-    if ($d['ouverts']) $parts[] = $d['ouverts'] . ' numéroté' . ($d['ouverts'] > 1 ? 's' : '') . ' ouvert' . ($d['ouverts'] > 1 ? 's' : '') . " (reste {$d['reste_ouverts']})";
-    if ($sans_num) $parts[] = pmma_cartons_catalogue($sans_num, $cap, $compact) . ($compact ? '' : " de $cap");
-    return $parts ? implode(' · ', $parts) : '0 carton';
+    $lignes = [];
+    foreach ($d['tailles'] ?? [] as $q => $t) {
+        $lignes[] = "Cartons de $q" . ($compact ? '' : ' (numérotés)') . ' : ' . $t['nb'] . ($compact ? '' : ' scellé' . ($t['nb'] > 1 ? 's' : ''))
+                  . ' · ' . ($t['nb'] * $q) . ' u'
+                  . ($t['reserves'] ? ', dont ' . $t['reserves'] . ' réservé' . ($t['reserves'] > 1 ? 's' : '') : '');
+    }
+    if ($d['ouverts']) $lignes[] = 'Numérotés ouverts : ' . $d['ouverts'] . ', reste ' . $d['reste_ouverts'] . ' u';
+    if ($sans_num) {
+        $nb = intdiv($sans_num, max(1, $cap));
+        $lignes[] = "Cartons de $cap" . ($compact ? '' : ' (sans code)') . " : ≈ $nb · $sans_num u";
+    }
+    return $lignes ?: ['0 carton'];
 }
 
 // ── FILTRES
@@ -1041,19 +1054,24 @@ include __DIR__ . '/../templates/header.php';
         $cap_item  = $type_capacites[$item['type_pmma']] ?? capacite_carton_pmma($item['type_pmma']);
         $nb_cart   = intdiv((int)$item['quantite'], $cap_item);
         $reste_u   = (int)$item['quantite'] % $cap_item;
+        $num_item  = !empty($pmc_stock[(int)$item['site_id']][$item['type_pmma']]);
+        $lignes_cart = pmma_detail_cartons($pmc_stock, (int)$item['site_id'], (string)$item['type_pmma'], (int)$item['quantite'], $cap_item, false);
       ?>
-      <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
         <div>
           <div style="font-size:13px;font-weight:600;color:var(--navy)"><?= h($item['type_pmma']) ?></div>
-          <div style="font-size:12px;color:var(--muted)">Seuil : <?= (int)($item['seuil_alerte'] ?? 10) ?><?= empty($pmc_stock[(int)$item['site_id']][$item['type_pmma']]) ? ' · carton de ' . $cap_item : ' · carton de ' . $cap_item . ' + numérotés' ?></div>
+          <div style="font-size:12px;color:var(--muted)">Seuil : <?= (int)($item['seuil_alerte'] ?? 10) ?><?= $num_item ? ' · cartons de ' . $cap_item . ' et numérotés' : ' · carton de ' . $cap_item ?></div>
         </div>
         <div style="text-align:right">
           <div style="font-family:'Montserrat',sans-serif;font-size:26px;font-weight:900;color:<?= $item['quantite'] < ($item['seuil_alerte'] ?? 10) ? 'var(--danger-d)' : 'var(--blue)' ?>">
             <?= (int)$item['quantite'] ?>
           </div>
           <div style="font-size:12px;color:var(--muted)">unités</div>
-          <div style="font-size:11.5px;color:#475569;max-width:260px"><?= h(pmma_detail_cartons($pmc_stock, (int)$item['site_id'], (string)$item['type_pmma'], (int)$item['quantite'], $cap_item, false)) ?></div>
+          <?php if (!$num_item): ?><div style="font-size:11.5px;color:#475569"><?= h($lignes_cart[0]) ?></div><?php endif; ?>
         </div>
+        <?php if ($num_item): ?>
+        <div style="flex-basis:100%;margin-top:6px;font-size:12px;color:#475569;line-height:1.6"><?= implode('<br>', array_map('h', $lignes_cart)) ?></div>
+        <?php endif; ?>
       </div>
       <?php if ($item['quantite'] < ($item['seuil_alerte'] ?? 10)): ?>
       <div class="pmma-alert"><i class="ph-duotone ph-warning"></i> Stock bas — commander</div>
@@ -1086,7 +1104,7 @@ include __DIR__ . '/../templates/header.php';
             <?php if ($cell): $bas = $cell['quantite'] < $cell['seuil']; $nb_c = intdiv($cell['quantite'], $cap_t); $rst = $cell['quantite'] % $cap_t; ?>
             <span style="font-weight:700;color:<?= $bas ? 'var(--danger-d)' : 'var(--navy)' ?>"><?= $cell['quantite'] ?></span>
             <?php if ($bas): ?><i class="ph-duotone ph-warning" style="color:var(--danger-d);margin-left:3px" title="Stock bas"></i><?php endif; ?>
-            <div style="font-size:11px;color:#475569"><?= h(pmma_detail_cartons($pmc_stock, (int)$sid, (string)$t, (int)$cell['quantite'], $cap_t, true)) ?></div>
+            <div style="font-size:11px;color:#475569;line-height:1.5"><?= implode('<br>', array_map('h', pmma_detail_cartons($pmc_stock, (int)$sid, (string)$t, (int)$cell['quantite'], $cap_t, true))) ?></div>
             <?php else: ?><span style="color:var(--muted)">—</span><?php endif; ?>
           </td>
           <?php endforeach; ?>
