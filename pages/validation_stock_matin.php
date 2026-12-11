@@ -1082,6 +1082,17 @@ if ($can_valider) {
     // Séparer : sites avec écarts (action GSB) vs sites auto-validés maintenant
     $sites_avec_ecarts  = array_values(array_filter($sites_non_valides, fn($s) => !$s['auto_valide'] && $s['nb_ecarts'] > 0));
     $sites_sans_point   = array_values(array_filter($sites_non_valides, fn($s) => !$s['auto_valide'] && $s['nb_ecarts'] === 0 && empty($s['bobines_detail'])));
+    // Journée sans production déclarée (point 18h) : aucune bobine n'a bougé,
+    // rien à valider — à distinguer d'un site qui n'a pas fait son point.
+    $sites_sans_production = [];
+    if ($sites_sans_point && db_colonne_existe('op_points_journaliers', 'sans_production')) {
+        $ids_sp = array_map('intval', array_column(db_fetch_all(
+            "SELECT DISTINCT site_id FROM op_points_journaliers
+              WHERE date_point=? AND type_point='point_18h' AND sans_production=1 AND statut <> 'brouillon'",
+            [$f_date]), 'site_id'));
+        $sites_sans_production = array_values(array_filter($sites_sans_point, fn($s) => in_array((int)$s['id'], $ids_sp, true)));
+        $sites_sans_point      = array_values(array_filter($sites_sans_point, fn($s) => !in_array((int)$s['id'], $ids_sp, true)));
+    }
     $sites_sans_import  = array_values(array_filter($sites_non_valides, fn($s) => !$s['auto_valide'] && $s['nb_ecarts'] === 0 && !empty($s['bobines_detail']) && !$s['dernier_import']));
     $sites_non_valides  = $sites_avec_ecarts; // compatibilité JS
 }
@@ -1607,6 +1618,20 @@ $nb_total_bobines = count($coord_reajust_details);
   <div style="display:flex;gap:6px;flex-wrap:wrap">
     <?php foreach($sites_sans_point as $s): ?>
     <span style="background:#E0F2FE;color:#0369A1;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600"><?= h($s['nom']) ?></span>
+    <?php endforeach; ?>
+  </div>
+</div>
+<?php endif; ?>
+
+<!-- Sites en journée sans production : rien à valider -->
+<?php if(!empty($sites_sans_production) && $can_valider): ?>
+<div style="background:#F8FAFC;border:1.5px solid #CBD5E1;border-radius:12px;padding:13px 18px;margin-bottom:20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+  <i class="ph-duotone ph-moon" style="color:#475569;font-size:20px;flex-shrink:0"></i>
+  <span style="font-weight:700;color:#334155;font-size:13px"><?= count($sites_sans_production) ?> site(s) sans production</span>
+  <span style="font-size:12px;color:#475569">aucune bobine utilisée ce jour : rien à valider, le site n'est pas bloqué.</span>
+  <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <?php foreach($sites_sans_production as $s): ?>
+    <span style="background:#E2E8F0;color:#334155;padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600"><?= h($s['nom']) ?></span>
     <?php endforeach; ?>
   </div>
 </div>
