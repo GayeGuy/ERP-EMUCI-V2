@@ -302,6 +302,12 @@ function _groupes_def(): array {
                 ['label'=>'Simulation & projection', 'icon'=>'ph-trend-up',
                  'url'=>'pages/simulation_stocks.php','active_keys'=>['simulation_stocks'],
                  'perm'=>['simulation_stocks','can_read']],
+                // Lecture financière de la production (films valorisés au prix
+                // des bobines, coût des casses, contrôle OptoPlate) — RAF, DAF
+                // et DG voient ce groupe (sql/migration_cout_revient.sql).
+                ['label'=>'Coût de revient & casses', 'icon'=>'ph-coins',
+                 'url'=>'pages/cout_revient.php','active_keys'=>['cout_revient'],
+                 'perm'=>['cout_revient','can_read']],
                 // Visible seulement si au moins un export de la page est permis.
                 ['label'=>'Exports',          'icon'=>'ph-export',
                  'url'=>'pages/export.php','active_keys'=>['export'],

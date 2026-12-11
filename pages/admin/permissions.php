@@ -132,6 +132,8 @@ $modules = [
     'resume_superviseur' => ['<i class="ph ph-chart-line-up" aria-hidden="true"></i>', 'Résumé superviseur', 'RAPPORTS'],
     'rivets'             => ['<i class="ph ph-wrench" aria-hidden="true"></i>', 'Rivets', 'STOCK'],
     'simulation_stocks'  => ['<i class="ph ph-trend-up" aria-hidden="true"></i>', 'Simulation & projection', 'RAPPORTS'],
+    // Modifier = saisir les prix des bobines (sql/migration_cout_revient.sql).
+    'cout_revient'       => ['<i class="ph ph-coins" aria-hidden="true"></i>', 'Coût de revient & casses (Modifier = prix des bobines)', 'RAPPORTS'],
     'sites'              => ['<i class="ph ph-buildings" aria-hidden="true"></i>', 'Sites', 'ADMINISTRATION'],
     'tracabilite_endommagements' => ['<i class="ph ph-first-aid-kit" aria-hidden="true"></i>', 'Traçabilité endommagements', 'BOBINES'],
     'referentiels_operations' => ['<i class="ph ph-sliders-horizontal" aria-hidden="true"></i>', 'Référentiels & capacités', 'ADMINISTRATION'],
