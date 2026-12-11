@@ -203,6 +203,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         ]);
     }
 
+    // ── Mise en utilisation d'un carton sur son site, ou annulation tant
+    //    qu'il est plein : coordinateur (son site) et gestionnaire de stock.
+    if ($action === 'carton_utiliser' || $action === 'carton_remettre') {
+        if (!$can_saisie && !($is_coord && $site_force)) json_response(false, 'Accès refusé.');
+        if (!pmc_util_pret()) json_response(false, 'Migration migration_pmma_cartons_utilisation.sql non jouée sur cette base.');
+        db_begin();
+        try {
+            if ($action === 'carton_utiliser') {
+                $k = pmc_mettre_en_utilisation(trim((string)($_POST['carton'] ?? '')), $site_force, (int)$user['id']);
+                $msg = "Carton {$k['numero']} mis en utilisation : le point journalier y prendra le PMMA {$k['type_pmma']} en premier.";
+                audit_log($user['id'], 'UPDATE', 'pmma', (int)$k['id'], "Carton PMMA {$k['numero']} mis en utilisation");
+            } else {
+                $k = pmc_remettre_scelle((int)($_POST['carton'] ?? 0), $site_force, (int)$user['id']);
+                $msg = "Carton {$k['numero']} remis en stock, scellé.";
+                audit_log($user['id'], 'UPDATE', 'pmma', (int)$k['id'], "Carton PMMA {$k['numero']} remis en stock (mise en utilisation annulée)");
+            }
+            db_commit();
+        } catch (InvalidArgumentException $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        catch (Exception $e) { db_rollback(); json_response(false, 'Erreur : ' . $e->getMessage()); }
+        json_response(true, $msg);
+    }
+
     if (!$can_saisie) json_response(false, 'Accès refusé.');
 
     // ── Entrée d'une plage de cartons numérotés : aperçu, puis enregistrement.
@@ -338,9 +360,11 @@ $pmc_ok = pmc_pret();
 $c_site = $c_type = $c_statut = $c_q = '';
 $cartons = $cartons_synthese = []; $cartons_total = 0; $pmc_fourn = [];
 if ($pmc_ok) {
-    // Consommation des sites : cartons réputés entamés quand le stock passe
-    // sous le total des cartons scellés (le point journalier compte en unités).
+    // Sorties en unités hors point journalier (sortie manuelle, inventaire,
+    // enlèvement hors carton) : décomptées des cartons du site.
     pmc_reconcilier(null, null, (int)$user['id']);
+    $pmc_util = pmc_util_pret();
+    $peut_ouvrir = $pmc_util && ($can_saisie || ($is_coord && $site_force));
     $c_site   = $site_force ?: (int)($_GET['c_site'] ?? 0);
     $c_type   = trim((string)($_GET['c_type'] ?? ''));
     $c_statut = (string)($_GET['c_statut'] ?? 'actifs');
@@ -348,7 +372,7 @@ if ($pmc_ok) {
     $cw = ['1=1']; $cp = [];
     if ($c_site) { $cw[] = 'k.site_id = ?'; $cp[] = $c_site; }
     if ($c_type !== '') { $cw[] = 'k.type_pmma = ?'; $cp[] = $c_type; }
-    if ($c_statut === 'actifs') $cw[] = "k.statut IN ('en_stock','en_transit','non_recu')";
+    if ($c_statut === 'actifs') $cw[] = "k.statut IN ('en_stock','en_utilisation','en_transit','non_recu')";
     elseif (isset(PMC_STATUTS[$c_statut])) { $cw[] = 'k.statut = ?'; $cp[] = $c_statut; }
     if ($c_q !== '') { $cw[] = 'k.numero LIKE ?'; $cp[] = '%' . pmc_normaliser($c_q) . '%'; }
     $cartons_total = (int)db_fetch_value("SELECT COUNT(*) FROM pmma_cartons k WHERE " . implode(' AND ', $cw), $cp);
@@ -359,14 +383,17 @@ if ($pmc_ok) {
                 CASE WHEN k.statut = 'en_stock' AND NOT (" . pmc_sql_libre('k') . ") THEN 1 ELSE 0 END AS reserve
            FROM pmma_cartons k JOIN sites s ON s.id = k.site_id LEFT JOIN pmma_fournisseurs f ON f.code = k.fournisseur
           WHERE " . implode(' AND ', $cw) . "
-          ORDER BY s.nom, k.type_pmma, k.mois_entree, k.sequence LIMIT 300", $cp);
+          ORDER BY s.nom, k.type_pmma, CASE k.statut WHEN 'en_utilisation' THEN 0 WHEN 'en_stock' THEN 1 ELSE 2 END,
+                   k.mois_entree, k.sequence LIMIT 300", $cp);
     // Synthèse par site et type : cartons scellés, en transit, stock hors carton.
     $cartons_synthese = db_fetch_all(
         "SELECT s.id AS site_id, s.nom AS site_nom, k.type_pmma,
                 SUM(CASE WHEN k.statut = 'en_stock' THEN 1 ELSE 0 END) AS scelles,
                 SUM(CASE WHEN k.statut = 'en_stock' THEN k.quantite ELSE 0 END) AS unites_scellees,
                 SUM(CASE WHEN k.statut = 'en_transit' THEN 1 ELSE 0 END) AS en_transit,
-                SUM(CASE WHEN k.statut = 'entame' THEN 1 ELSE 0 END) AS entames,
+                SUM(CASE WHEN k.statut IN ('entame','en_utilisation') THEN 1 ELSE 0 END) AS ouverts,
+                SUM(CASE WHEN k.statut = 'en_utilisation' THEN " . ($pmc_util ? 'COALESCE(k.restant, k.quantite)' : 'k.quantite') . " ELSE 0 END) AS reste_ouverts,
+                SUM(CASE WHEN k.statut = 'epuise' THEN 1 ELSE 0 END) AS epuises,
                 COALESCE(MAX(sp.quantite), 0) AS stock_unites
            FROM pmma_cartons k JOIN sites s ON s.id = k.site_id
            LEFT JOIN stock_pmma_site sp ON sp.site_id = k.site_id AND sp.type_pmma = k.type_pmma
@@ -376,6 +403,49 @@ if ($pmc_ok) {
                                  FROM pmma_fournisseurs f ORDER BY f.code");
 }
 $onglet_initial = ($pmc_ok && ($_GET['onglet'] ?? '') === 'cartons') ? 'cartons' : 'stock';
+
+// Cartons numérotés présents sur chaque site (scellés, ouverts) : l'onglet
+// Stock actuel en montre le vrai nombre au lieu d'une estimation par la
+// capacité du catalogue (un D50 contient 50 unités, pas 25).
+$pmc_stock = [];
+if ($pmc_ok) {
+    $_util = pmc_util_pret();
+    foreach (db_fetch_all(
+        "SELECT k.site_id, k.type_pmma,
+                SUM(CASE WHEN k.statut = 'en_stock' THEN 1 ELSE 0 END) AS scelles,
+                SUM(CASE WHEN k.statut = 'en_stock' THEN k.quantite ELSE 0 END) AS u_scelles,
+                SUM(CASE WHEN k.statut = 'en_stock' AND NOT (" . pmc_sql_libre('k') . ") THEN 1 ELSE 0 END) AS reserves,
+                SUM(CASE WHEN k.statut = 'en_utilisation' THEN 1 ELSE 0 END) AS ouverts,
+                SUM(CASE WHEN k.statut = 'en_utilisation' THEN " . ($_util ? 'COALESCE(k.restant, k.quantite)' : 'k.quantite') . " ELSE 0 END) AS reste_ouverts
+           FROM pmma_cartons k WHERE k.statut IN ('en_stock','en_utilisation')
+          GROUP BY k.site_id, k.type_pmma") as $r)
+        $pmc_stock[(int)$r['site_id']][$r['type_pmma']] = array_map('intval', $r);
+    // Un site dont les cartons sont tous épuisés ou partis reste suivi en
+    // cartons numérotés : son reste s'affiche « sans numéro », pas en estimation.
+    foreach (db_fetch_all("SELECT DISTINCT site_id, type_pmma FROM pmma_cartons WHERE site_id IS NOT NULL") as $r)
+        $pmc_stock[(int)$r['site_id']][$r['type_pmma']] ??= ['scelles' => 0, 'u_scelles' => 0, 'reserves' => 0, 'ouverts' => 0, 'reste_ouverts' => 0];
+}
+/** Unités sans numéro ramenées en cartons du catalogue (règle d'origine : carton de 25 pour le Type D). */
+function pmma_cartons_catalogue(int $unites, int $cap, bool $compact): string {
+    $nb = intdiv($unites, max(1, $cap)); $r = $unites % max(1, $cap);
+    return $compact ? "$nb carton(s)" . ($r ? "+$r" : '') : "≈ $nb carton(s)" . ($r ? " + $r u." : '');
+}
+/**
+ * Ligne sous la quantité d'un site × type. Les cartons numérotés (ex. D50,
+ * 50 unités) sont comptés à part ; le reste du stock, sans numéro, garde la
+ * règle d'origine : cartons de la capacité du catalogue (25 pour le Type D).
+ */
+function pmma_detail_cartons(array $pmc_stock, int $site_id, string $type, int $quantite, int $cap, bool $compact): string {
+    $d = $pmc_stock[$site_id][$type] ?? null;
+    if (!$d) return pmma_cartons_catalogue($quantite, $cap, $compact);
+    $sans_num = max(0, $quantite - $d['u_scelles'] - $d['reste_ouverts']);
+    $parts = [];
+    if ($d['scelles']) $parts[] = $d['scelles'] . ' numéroté' . ($d['scelles'] > 1 ? 's' : '') . ($compact ? '' : " scellé" . ($d['scelles'] > 1 ? 's' : '') . " ({$d['u_scelles']} u)")
+                                  . ($d['reserves'] ? ', dont ' . $d['reserves'] . ' réservé' . ($d['reserves'] > 1 ? 's' : '') : '');
+    if ($d['ouverts']) $parts[] = $d['ouverts'] . ' numéroté' . ($d['ouverts'] > 1 ? 's' : '') . ' ouvert' . ($d['ouverts'] > 1 ? 's' : '') . " (reste {$d['reste_ouverts']})";
+    if ($sans_num) $parts[] = pmma_cartons_catalogue($sans_num, $cap, $compact) . ($compact ? '' : " de $cap");
+    return $parts ? implode(' · ', $parts) : '0 carton';
+}
 
 // ── FILTRES
 $f_site = $site_force ?: (int)($_GET['site'] ?? 0);
@@ -975,14 +1045,14 @@ include __DIR__ . '/../templates/header.php';
       <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
         <div>
           <div style="font-size:13px;font-weight:600;color:var(--navy)"><?= h($item['type_pmma']) ?></div>
-          <div style="font-size:12px;color:var(--muted)">Seuil : <?= (int)($item['seuil_alerte'] ?? 10) ?> · carton de <?= $cap_item ?></div>
+          <div style="font-size:12px;color:var(--muted)">Seuil : <?= (int)($item['seuil_alerte'] ?? 10) ?><?= empty($pmc_stock[(int)$item['site_id']][$item['type_pmma']]) ? ' · carton de ' . $cap_item : ' · carton de ' . $cap_item . ' + numérotés' ?></div>
         </div>
         <div style="text-align:right">
           <div style="font-family:'Montserrat',sans-serif;font-size:26px;font-weight:900;color:<?= $item['quantite'] < ($item['seuil_alerte'] ?? 10) ? 'var(--danger-d)' : 'var(--blue)' ?>">
             <?= (int)$item['quantite'] ?>
           </div>
           <div style="font-size:12px;color:var(--muted)">unités</div>
-          <div style="font-size:11.5px;color:var(--muted)">≈ <?= $nb_cart ?> carton(s)<?= $reste_u ? " + $reste_u u." : '' ?></div>
+          <div style="font-size:11.5px;color:#475569;max-width:260px"><?= h(pmma_detail_cartons($pmc_stock, (int)$item['site_id'], (string)$item['type_pmma'], (int)$item['quantite'], $cap_item, false)) ?></div>
         </div>
       </div>
       <?php if ($item['quantite'] < ($item['seuil_alerte'] ?? 10)): ?>
@@ -1002,7 +1072,7 @@ include __DIR__ . '/../templates/header.php';
     <table class="pmma-matrix">
       <thead><tr>
         <th>Site</th>
-        <?php foreach ($pmma_types as $t): ?><th><?= h($t) ?> <span style="font-weight:400;color:var(--muted)">(carton de <?= $type_capacites[$t] ?? capacite_carton_pmma($t) ?>)</span></th><?php endforeach; ?>
+        <?php foreach ($pmma_types as $t): $_num = (bool)array_filter($pmc_stock, fn($par) => isset($par[$t])); ?><th><?= h($t) ?> <span style="font-weight:400;color:var(--muted)">(carton de <?= $type_capacites[$t] ?? capacite_carton_pmma($t) ?><?= $_num ? ' + numérotés' : '' ?>)</span></th><?php endforeach; ?>
         <th>Total <span style="font-weight:400;color:var(--muted)">(unités)</span></th>
       </tr></thead>
       <tbody>
@@ -1016,7 +1086,7 @@ include __DIR__ . '/../templates/header.php';
             <?php if ($cell): $bas = $cell['quantite'] < $cell['seuil']; $nb_c = intdiv($cell['quantite'], $cap_t); $rst = $cell['quantite'] % $cap_t; ?>
             <span style="font-weight:700;color:<?= $bas ? 'var(--danger-d)' : 'var(--navy)' ?>"><?= $cell['quantite'] ?></span>
             <?php if ($bas): ?><i class="ph-duotone ph-warning" style="color:var(--danger-d);margin-left:3px" title="Stock bas"></i><?php endif; ?>
-            <div style="font-size:11px;color:var(--muted)"><?= $nb_c ?> carton(s)<?= $rst ? "+$rst" : '' ?></div>
+            <div style="font-size:11px;color:#475569"><?= h(pmma_detail_cartons($pmc_stock, (int)$sid, (string)$t, (int)$cell['quantite'], $cap_t, true)) ?></div>
             <?php else: ?><span style="color:var(--muted)">—</span><?php endif; ?>
           </td>
           <?php endforeach; ?>
@@ -1102,8 +1172,8 @@ include __DIR__ . '/../templates/header.php';
 <div class="pmma-tab-panel" id="tabPanelCartons">
   <p style="font-size:12.5px;color:#475569;margin:0 0 14px;max-width:80ch">
     Chaque carton numéroté (ex. FA-D50-1226-0001) est suivi du dépôt jusqu'au site : réservé à la préparation de la commande,
-    en transit à l'enlèvement, reçu sur le site à la réception. Le stock reste compté en unités ; un carton passe « entamé »
-    quand le stock du site descend sous le total de ses cartons scellés.
+    en transit à l'enlèvement, reçu sur le site à la réception. Sur le site, le coordinateur met en utilisation le carton qu'il ouvre ;
+    le point journalier validé décompte son reste, puis ouvre le carton suivant s'il le faut. Un carton vide passe « épuisé ».
   </p>
 
   <?php if ($cartons_synthese): ?>
@@ -1111,22 +1181,37 @@ include __DIR__ . '/../templates/header.php';
     <div class="card-header"><h3><i class="ph-duotone ph-map-pin" style="vertical-align:middle"></i> Cartons par site</h3></div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Site</th><th>Type</th><th style="text-align:right">Cartons scellés</th><th style="text-align:right">Unités en cartons</th>
-          <th style="text-align:right">Hors carton</th><th style="text-align:right">En transit</th><th style="text-align:right">Entamés</th></tr></thead>
+        <thead><tr><th>Site</th><th>Type</th><th style="text-align:right">Scellés</th><th style="text-align:right">En utilisation</th>
+          <th style="text-align:right">Cartons sans numéro</th><th style="text-align:right">En transit</th><th style="text-align:right">Épuisés</th></tr></thead>
         <tbody>
-        <?php foreach ($cartons_synthese as $g): $hors = max(0, (int)$g['stock_unites'] - (int)$g['unites_scellees']); ?>
+        <?php foreach ($cartons_synthese as $g):
+            $sans_num = max(0, (int)$g['stock_unites'] - (int)$g['unites_scellees'] - (int)$g['reste_ouverts']); ?>
           <tr>
             <td><?= h($g['site_nom']) ?></td>
             <td><?= h($g['type_pmma']) ?></td>
-            <td style="text-align:right;font-weight:800;color:var(--navy)"><?= (int)$g['scelles'] ?></td>
-            <td style="text-align:right"><?= (int)$g['unites_scellees'] ?></td>
-            <td style="text-align:right;color:var(--muted)" title="Stock du site sans numéro de carton"><?= $hors ?></td>
+            <td style="text-align:right"><strong style="color:var(--navy)"><?= (int)$g['scelles'] ?></strong> <span style="color:#475569;font-size:12px">· <?= (int)$g['unites_scellees'] ?> u</span></td>
+            <td style="text-align:right"><?php if ((int)$g['ouverts']): ?><strong style="color:#075985"><?= (int)$g['ouverts'] ?></strong> <span style="color:#475569;font-size:12px">· reste <?= (int)$g['reste_ouverts'] ?> u</span><?php else: ?><span style="color:var(--muted)">0</span><?php endif; ?></td>
+            <?php $cap_g = $type_capacites[$g['type_pmma']] ?? capacite_carton_pmma($g['type_pmma']); ?>
+            <td style="text-align:right;color:#475569" title="Stock du site hors des cartons numérotés : <?= $sans_num ?> u, en cartons de <?= $cap_g ?>"><?= h(pmma_cartons_catalogue($sans_num, $cap_g, false)) ?> <span style="font-size:12px">de <?= $cap_g ?></span></td>
             <td style="text-align:right"><?= (int)$g['en_transit'] ?></td>
-            <td style="text-align:right;color:var(--muted)"><?= (int)$g['entames'] ?></td>
+            <td style="text-align:right;color:#475569"><?= (int)$g['epuises'] ?></td>
           </tr>
         <?php endforeach; ?>
         </tbody>
       </table>
+    </div>
+  </div>
+  <?php endif; ?>
+
+  <?php if ($peut_ouvrir): ?>
+  <div class="card" style="margin-bottom:16px;padding:14px 18px">
+    <label for="ouvrirScan" style="display:block;font-size:13px;font-weight:700;color:var(--navy);margin-bottom:6px">
+      <i class="ph-duotone ph-box-arrow-up" aria-hidden="true"></i> Mettre un carton en utilisation</label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <input id="ouvrirScan" class="form-control" autocomplete="off" placeholder="Scanner le carton qu'on ouvre" style="width:260px;font-family:monospace"
+        onkeydown="if(event.key==='Enter'){event.preventDefault();utiliserCarton(this.value);}">
+      <button type="button" class="btn btn-primary btn-sm" onclick="utiliserCarton(document.getElementById('ouvrirScan').value)">Mettre en utilisation</button>
+      <span style="font-size:12px;color:#475569">Le point journalier prend d'abord dans les cartons en utilisation, puis ouvre le suivant.</span>
     </div>
   </div>
   <?php endif; ?>
@@ -1149,9 +1234,9 @@ include __DIR__ . '/../templates/header.php';
           <?php foreach (array_keys($catalogue_pmma) as $t): ?><option value="<?= h($t) ?>" <?= $c_type === $t ? 'selected' : '' ?>><?= h($t) ?></option><?php endforeach; ?>
         </select>
         <select name="c_statut" class="form-control" aria-label="Statut" style="width:auto">
-          <option value="actifs" <?= $c_statut === 'actifs' ? 'selected' : '' ?>>En stock, en transit, non reçus</option>
+          <option value="actifs" <?= $c_statut === 'actifs' ? 'selected' : '' ?>>En stock, en utilisation, en transit, non reçus</option>
           <option value="tous" <?= $c_statut === 'tous' ? 'selected' : '' ?>>Tous les statuts</option>
-          <?php foreach (PMC_STATUTS as $k => $lib): ?><option value="<?= $k ?>" <?= $c_statut === $k ? 'selected' : '' ?>><?= $lib ?></option><?php endforeach; ?>
+          <?php foreach (PMC_STATUTS as $k => $lib): if ($k === 'entame' && $pmc_util) continue; ?><option value="<?= $k ?>" <?= $c_statut === $k ? 'selected' : '' ?>><?= $lib ?></option><?php endforeach; ?>
         </select>
         <button class="btn btn-secondary btn-sm" type="submit"><i class="ph ph-funnel" aria-hidden="true"></i> Filtrer</button>
       </form>
@@ -1164,15 +1249,17 @@ include __DIR__ . '/../templates/header.php';
     <?php else: ?>
     <div class="table-wrap">
       <table data-paginer="25">
-        <thead><tr><th>N° de carton</th><th>Type</th><th style="text-align:right">Unités</th><th>Fournisseur</th><th>Entrée</th><th>Site</th><th>Statut</th><th></th></tr></thead>
+        <thead><tr><th>N° de carton</th><th>Type</th><th style="text-align:right">Reste</th><th>Fournisseur</th><th>Entrée</th><th>Site</th><th>Statut</th><th></th></tr></thead>
         <tbody>
         <?php foreach ($cartons as $k):
             $st_col = ['en_stock' => ['#DCFCE7','#166534'], 'en_transit' => ['#DBEAFE','#1E40AF'], 'non_recu' => ['#FEF3C7','#92400E'],
-                       'entame' => ['#F1F5F9','#475569'], 'perdu' => ['#FEE2E2','#991B1B']][$k['statut']] ?? ['#F1F5F9','#475569']; ?>
+                       'en_utilisation' => ['#E0F2FE','#075985'], 'epuise' => ['#F1F5F9','#475569'],
+                       'entame' => ['#F1F5F9','#475569'], 'perdu' => ['#FEE2E2','#991B1B']][$k['statut']] ?? ['#F1F5F9','#475569'];
+            $reste = match ($k['statut']) { 'en_utilisation' => (int)($k['restant'] ?? $k['quantite']), 'epuise', 'perdu', 'entame' => 0, default => (int)$k['quantite'] }; ?>
           <tr>
             <td style="font-family:monospace;font-weight:700;white-space:nowrap"><?= h($k['numero']) ?></td>
             <td><?= h($k['type_pmma']) ?></td>
-            <td style="text-align:right"><?= (int)$k['quantite'] ?></td>
+            <td style="text-align:right;white-space:nowrap"><strong><?= $reste ?></strong><span style="color:#475569"> / <?= (int)$k['quantite'] ?></span></td>
             <td><?= h($k['fournisseur_nom'] ?? $k['fournisseur']) ?></td>
             <td style="white-space:nowrap"><?= date('m/Y', strtotime($k['mois_entree'])) ?></td>
             <td><?= h($k['site_nom']) ?></td>
@@ -1181,7 +1268,13 @@ include __DIR__ . '/../templates/header.php';
               <?php if ((int)$k['reserve']): ?><div style="font-size:11.5px;color:#92400E;margin-top:3px">Réservé · <?= h($k['commande_numero'] ?? '') ?></div>
               <?php elseif (in_array($k['statut'], ['en_transit','non_recu'], true) && $k['commande_numero']): ?><div style="font-size:11.5px;color:var(--muted);margin-top:3px"><?= h($k['commande_numero']) ?></div><?php endif; ?>
             </td>
-            <td style="text-align:right"><button type="button" class="btn btn-secondary btn-sm" onclick="journalCarton(<?= (int)$k['id'] ?>)" aria-label="Historique du carton <?= h($k['numero']) ?>"><i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i> Historique</button></td>
+            <td style="text-align:right;white-space:nowrap">
+              <?php if ($peut_ouvrir && $k['statut'] === 'en_stock' && !(int)$k['reserve']): ?>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="utiliserCarton(<?= (int)$k['id'] ?>)" aria-label="Mettre en utilisation le carton <?= h($k['numero']) ?>"><i class="ph ph-box-arrow-up" aria-hidden="true"></i> Utiliser</button>
+              <?php elseif ($peut_ouvrir && $k['statut'] === 'en_utilisation' && (int)($k['restant'] ?? $k['quantite']) === (int)$k['quantite']): ?>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="remettreCarton(<?= (int)$k['id'] ?>)" aria-label="Remettre en stock le carton <?= h($k['numero']) ?>"><i class="ph ph-arrow-counter-clockwise" aria-hidden="true"></i> Remettre en stock</button>
+              <?php endif; ?>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="journalCarton(<?= (int)$k['id'] ?>)" aria-label="Historique du carton <?= h($k['numero']) ?>"><i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i> Historique</button></td>
           </tr>
         <?php endforeach; ?>
         </tbody>
@@ -1436,6 +1529,19 @@ function pmmaTab(name){
 }
 <?php if ($onglet_initial === 'cartons'): ?>pmmaTab('cartons');<?php endif; ?>
 const escP = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+async function utiliserCarton(carton){
+    carton = String(carton ?? '').trim();
+    if (!carton) return;
+    const r = await ap({action:'carton_utiliser', carton});
+    toast(r.message, r.success ? 'success' : 'error');
+    if (r.success) setTimeout(() => { location.href = location.pathname + '?onglet=cartons'; }, 700);
+    else { const i = document.getElementById('ouvrirScan'); if (i) { i.select(); i.focus(); } }
+}
+async function remettreCarton(id){
+    const r = await ap({action:'carton_remettre', carton:id});
+    toast(r.message, r.success ? 'success' : 'error');
+    if (r.success) setTimeout(() => { location.href = location.pathname + '?onglet=cartons'; }, 700);
+}
 async function journalCarton(id){
     const r = await ap({action:'carton_journal', id});
     if (!r.success) { toast(r.message, 'error'); return; }

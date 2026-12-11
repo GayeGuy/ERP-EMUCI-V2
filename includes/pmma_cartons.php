@@ -16,9 +16,16 @@
 //    - enlèvement : cartons « en transit » (pmc_expedier) ;
 //    - réception : cartons cochés passés au site, décochés « non reçus »
 //      (pmc_receptionner), puis tranchés avec l'écart (pmc_ecart_traite) ;
-//    - consommation : quand le stock d'un site passe sous le total de ses
-//      cartons scellés, les plus anciens sont réputés entamés
-//      (pmc_reconcilier) — le point journalier compte en unités.
+//    - utilisation sur le site : le coordinateur met un carton en
+//      utilisation (pmc_mettre_en_utilisation) ; le point journalier validé
+//      décompte le reste des cartons ouverts, du plus ancien au plus récent,
+//      et ouvre d'office le carton scellé suivant s'il le faut
+//      (pmc_consommer_point) ; un carton vide passe « épuisé ». Un point
+//      rouvert remet ce qu'il avait pris (pmc_annuler_point). Le stock sans
+//      numéro du site n'est entamé qu'une fois ses cartons épuisés.
+//    - autres sorties en unités (sortie manuelle, inventaire…) : quand le
+//      stock d'un site passe sous ce que contiennent ses cartons, la
+//      différence est prise de la même façon (pmc_reconcilier).
 //
 //  Réservation : un carton en stock est réservé tant que sa ligne
 //  (commande_ligne_id) est préparée et que sa commande n'est pas partie.
@@ -27,6 +34,8 @@
 //
 //  Tables : sql/migration_pmma_cartons.sql. Sans elles, tout est inactif
 //  (pmc_pret() faux) et les écrans gardent leur comportement d'avant.
+//  Utilisation : sql/migration_pmma_cartons_utilisation.sql (pmc_util_pret()) ;
+//  sans elle, un carton est seulement réputé « entamé » (ancien décompte).
 // ============================================================
 
 require_once __DIR__ . '/db.php';
@@ -38,6 +47,8 @@ const PMC_STATUTS = [
     'en_stock'   => 'En stock',
     'en_transit' => 'En transit',
     'non_recu'   => 'Non reçu',
+    'en_utilisation' => 'En utilisation',
+    'epuise'     => 'Épuisé',
     'entame'     => 'Entamé',
     'perdu'      => 'Perdu',
 ];
@@ -51,6 +62,11 @@ const PMC_MOUVEMENTS = [
     'restitue' => 'Remis en stock au dépôt',
     'perdu'    => 'Déclaré perdu',
     'entame'   => 'Entamé (stock du site sous ses cartons scellés)',
+    'utilisation'  => 'Mis en utilisation',
+    'remis_scelle' => 'Remis en stock (pas encore entamé)',
+    'consommation' => 'Consommé',
+    'epuise'       => 'Épuisé',
+    'annulation'   => 'Consommation remise (point rouvert)',
 ];
 
 /** Tables du registre présentes ? */
@@ -59,6 +75,12 @@ function pmc_pret(): bool {
     return $ok ??= (bool)db_fetch_value(
         "SELECT COUNT(*) FROM information_schema.tables
           WHERE table_schema = current_schema() AND table_name = 'pmma_cartons_mouvements'");
+}
+
+/** Migration d'utilisation (reste par carton, décompte par point) jouée ? */
+function pmc_util_pret(): bool {
+    static $ok = null;
+    return $ok ??= pmc_pret() && db_colonne_existe('pmma_cartons', 'restant') && db_colonne_existe('pmma_cartons_conso', 'point_id');
 }
 
 /** Fournisseurs : code => nom ($tous : y compris les inactifs). */
@@ -135,7 +157,14 @@ function pmc_plage(string $premier, string $dernier = ''): array {
 }
 
 /** Journal d'un carton. */
-function pmc_mvt(int $carton_id, string $type, ?int $site_id, ?int $cmd_id, string $notes, ?int $user_id, ?int $ligne_id = null): void {
+function pmc_mvt(int $carton_id, string $type, ?int $site_id, ?int $cmd_id, string $notes, ?int $user_id, ?int $ligne_id = null,
+                 ?int $quantite = null, ?int $point_id = null): void {
+    if (pmc_util_pret()) {
+        db_query("INSERT INTO pmma_cartons_mouvements (carton_id, type, site_id, commande_id, commande_ligne_id, notes, created_by, quantite, point_id)
+                  VALUES (?,?,?,?,?,?,?,?,?)",
+            [$carton_id, $type, $site_id, $cmd_id, $ligne_id, mb_substr($notes, 0, 255), $user_id, $quantite, $point_id]);
+        return;
+    }
     db_query("INSERT INTO pmma_cartons_mouvements (carton_id, type, site_id, commande_id, commande_ligne_id, notes, created_by) VALUES (?,?,?,?,?,?,?)",
         [$carton_id, $type, $site_id, $cmd_id, $ligne_id, mb_substr($notes, 0, 255), $user_id]);
 }
@@ -212,6 +241,26 @@ function pmc_sql_libre(string $k = 'k'): string {
  */
 function pmc_reconcilier(?int $site_id = null, ?string $type = null, ?int $user_id = null): int {
     if (!pmc_pret()) return 0;
+    if (pmc_util_pret()) {
+        // Unités contenues dans les cartons du site (scellés et ouverts) au-delà
+        // de son stock : prises comme une consommation (ouverts, puis scellés).
+        $w = ["k.statut IN ('en_stock','en_utilisation')"]; $p = [];
+        if ($site_id) { $w[] = 'k.site_id = ?'; $p[] = $site_id; }
+        if ($type !== null) { $w[] = 'k.type_pmma = ?'; $p[] = $type; }
+        $n = 0;
+        foreach (db_fetch_all(
+            "SELECT k.site_id, k.type_pmma, SUM(" . pmc_sql_contenu('k') . ") AS contenu,
+                    COALESCE((SELECT sp.quantite FROM stock_pmma_site sp WHERE sp.site_id = k.site_id AND sp.type_pmma = k.type_pmma), 0) AS unites
+               FROM pmma_cartons k WHERE " . implode(' AND ', $w) . "
+              GROUP BY k.site_id, k.type_pmma", $p) as $g) {
+            $exces = (int)$g['contenu'] - max(0, (int)$g['unites']);
+            if ($exces <= 0) continue;
+            $r = _pmc_prelever((int)$g['site_id'], $g['type_pmma'], $exces, $user_id, null,
+                "Stock du site : {$g['unites']} unités pour {$g['contenu']} dans ses cartons");
+            $n += $r['ouverts'];
+        }
+        return $n;
+    }
     $w = ["k.statut = 'en_stock'"]; $p = [];
     if ($site_id) { $w[] = 'k.site_id = ?'; $p[] = $site_id; }
     if ($type !== null) { $w[] = 'k.type_pmma = ?'; $p[] = $type; }
@@ -240,12 +289,167 @@ function pmc_reconcilier(?int $site_id = null, ?string $type = null, ?int $user_
     return $n;
 }
 
-/** Unités du site qui ne sont dans aucun carton scellé (stock sans numéro). */
+/** Unités contenues dans un carton scellé ou ouvert (expression SQL). */
+function pmc_sql_contenu(string $k = 'k'): string {
+    return pmc_util_pret()
+        ? "CASE WHEN $k.statut = 'en_utilisation' THEN COALESCE($k.restant, $k.quantite) WHEN $k.statut = 'en_stock' THEN $k.quantite ELSE 0 END"
+        : "CASE WHEN $k.statut = 'en_stock' THEN $k.quantite ELSE 0 END";
+}
+
+/**
+ * Unités du site qui ne sont dans aucun carton scellé : stock sans numéro
+ * et reste des cartons ouverts, qui peuvent partir « hors carton » (le
+ * carton ouvert est ensuite décompté par pmc_reconcilier).
+ */
 function pmc_hors_carton(int $site_id, string $type): int {
     $u = (int)(db_fetch_value("SELECT quantite FROM stock_pmma_site WHERE site_id=? AND type_pmma=?", [$site_id, $type]) ?? 0);
     $s = (int)(db_fetch_value("SELECT COALESCE(SUM(quantite),0) FROM pmma_cartons WHERE site_id=? AND type_pmma=? AND statut='en_stock'",
         [$site_id, $type]) ?? 0);
     return max(0, $u - $s);
+}
+
+// ── Utilisation sur le site ──────────────────────────────────
+
+/**
+ * Ouvre un carton (statut en_utilisation). $k : ligne de pmma_cartons
+ * verrouillée. Transaction de l'appelant.
+ */
+function _pmc_ouvrir(array $k, ?int $user_id, string $notes, ?int $point_id = null): void {
+    db_query("UPDATE pmma_cartons SET statut = 'en_utilisation', restant = COALESCE(restant, quantite), commande_ligne_id = NULL,
+                     ouvert_at = CURRENT_TIMESTAMP, ouvert_par = ?, maj_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [$user_id, (int)$k['id']]);
+    pmc_mvt((int)$k['id'], 'utilisation', (int)$k['site_id'], null, $notes, $user_id, null, null, $point_id);
+}
+
+/**
+ * Prend $qte unités dans les cartons du site : d'abord ceux en utilisation
+ * (le plus anciennement ouvert d'abord), puis en ouvrant d'office le carton
+ * scellé libre le plus ancien. S'arrête quand il n'y a plus de carton (le
+ * reste vient du stock sans numéro). Avec $point_id, chaque prise est notée
+ * dans pmma_cartons_conso. Transaction de l'appelant.
+ * Renvoie ['pris' => unités prises dans des cartons, 'ouverts' => cartons ouverts].
+ */
+function _pmc_prelever(int $site_id, string $type, int $qte, ?int $user_id, ?int $point_id, string $notes): array {
+    $pris = 0; $ouverts = 0;
+    while ($qte > 0) {
+        $k = db_fetch_one(
+            "SELECT k.* FROM pmma_cartons k WHERE k.site_id = ? AND k.type_pmma = ? AND k.statut = 'en_utilisation'
+                AND COALESCE(k.restant, k.quantite) > 0
+              ORDER BY k.ouvert_at, k.id LIMIT 1 FOR UPDATE", [$site_id, $type]);
+        $ouvert = false;
+        if (!$k) {
+            $k = db_fetch_one(
+                "SELECT k.* FROM pmma_cartons k WHERE k.site_id = ? AND k.type_pmma = ? AND " . pmc_sql_libre('k') . "
+                  ORDER BY k.mois_entree, k.sequence, k.id LIMIT 1 FOR UPDATE", [$site_id, $type]);
+            if (!$k) break;
+            _pmc_ouvrir($k, $user_id, 'Ouvert d\'office : ' . $notes, $point_id);
+            $k['restant'] = $k['restant'] ?? $k['quantite'];
+            $ouvert = true; $ouverts++;
+        }
+        $reste = (int)($k['restant'] ?? $k['quantite']);
+        $t = min($reste, $qte);
+        $apres = $reste - $t;
+        db_query("UPDATE pmma_cartons SET restant = ?, statut = ?, maj_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [$apres, $apres === 0 ? 'epuise' : 'en_utilisation', (int)$k['id']]);
+        pmc_mvt((int)$k['id'], 'consommation', $site_id, null, "$notes : $t unité(s), reste $apres", $user_id, null, $t, $point_id);
+        if ($apres === 0) pmc_mvt((int)$k['id'], 'epuise', $site_id, null, 'Carton vide', $user_id, null, null, $point_id);
+        if ($point_id)
+            db_query("INSERT INTO pmma_cartons_conso (point_id, carton_id, quantite, ouvert) VALUES (?,?,?,?)",
+                [$point_id, (int)$k['id'], $t, $ouvert ? 1 : 0]);
+        $qte -= $t; $pris += $t;
+    }
+    return ['pris' => $pris, 'ouverts' => $ouverts];
+}
+
+/**
+ * Point journalier validé : $qte unités de $type consommées sur le site
+ * (utilisés + endommagés + non conformes), décomptées des cartons. À
+ * appeler avant le retrait du stock en unités. Transaction de l'appelant.
+ */
+function pmc_consommer_point(int $point_id, int $site_id, string $type, int $qte, ?int $user_id): int {
+    if (!pmc_util_pret() || $qte <= 0) return 0;
+    $date = db_fetch_value("SELECT date_point FROM op_points_journaliers WHERE id = ?", [$point_id]);
+    $lib  = 'Point du ' . ($date ? date('d/m/Y', strtotime((string)$date)) : "n° $point_id");
+    return _pmc_prelever($site_id, $type, $qte, $user_id, $point_id, $lib)['pris'];
+}
+
+/**
+ * Point rouvert (stock remis) : ce qu'il avait pris retourne dans ses
+ * cartons ; un carton qu'il avait ouvert d'office et qui redevient plein
+ * repasse scellé. Transaction de l'appelant.
+ */
+function pmc_annuler_point(int $point_id, ?int $user_id): int {
+    if (!pmc_util_pret()) return 0;
+    $n = 0;
+    foreach (db_fetch_all(
+        "SELECT c.carton_id, SUM(c.quantite) AS quantite, MAX(c.ouvert) AS ouvert
+           FROM pmma_cartons_conso c WHERE c.point_id = ? GROUP BY c.carton_id", [$point_id]) as $c) {
+        $k = db_fetch_one("SELECT * FROM pmma_cartons WHERE id = ? FOR UPDATE", [(int)$c['carton_id']]);
+        if (!$k || !in_array($k['statut'], ['en_utilisation', 'epuise'], true)) continue;
+        $reste = min((int)$k['quantite'], (int)($k['restant'] ?? $k['quantite']) + (int)$c['quantite']);
+        if ((int)$c['ouvert'] && $reste === (int)$k['quantite']) {
+            db_query("UPDATE pmma_cartons SET statut = 'en_stock', restant = NULL, ouvert_at = NULL, ouvert_par = NULL, maj_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [(int)$k['id']]);
+            pmc_mvt((int)$k['id'], 'remis_scelle', (int)$k['site_id'], null, 'Point rouvert : le carton redevient plein', $user_id, null, (int)$c['quantite'], $point_id);
+        } else {
+            db_query("UPDATE pmma_cartons SET statut = 'en_utilisation', restant = ?, maj_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [$reste, (int)$k['id']]);
+            pmc_mvt((int)$k['id'], 'annulation', (int)$k['site_id'], null, "Point rouvert : {$c['quantite']} unité(s) remise(s), reste $reste",
+                $user_id, null, (int)$c['quantite'], $point_id);
+        }
+        $n++;
+    }
+    db_query("DELETE FROM pmma_cartons_conso WHERE point_id = ?", [$point_id]);
+    return $n;
+}
+
+/**
+ * Le coordinateur (ou le gestionnaire) ouvre un carton scellé de son site.
+ * $site_force : site imposé à l'utilisateur (coordinateur), 0 sinon.
+ * Transaction de l'appelant. Renvoie le carton.
+ */
+function pmc_mettre_en_utilisation(string $numero_ou_id, int $site_force, ?int $user_id): array {
+    if (!pmc_util_pret()) throw new InvalidArgumentException('Migration migration_pmma_cartons_utilisation.sql non jouée sur cette base.');
+    $num = ctype_digit($numero_ou_id) ? null : pmc_normaliser($numero_ou_id);
+    $k = $num === null ? db_fetch_one("SELECT * FROM pmma_cartons WHERE id = ? FOR UPDATE", [(int)$numero_ou_id])
+                       : db_fetch_one("SELECT * FROM pmma_cartons WHERE numero = ? FOR UPDATE", [$num]);
+    if (!$k || ($site_force && (int)$k['site_id'] !== $site_force))
+        throw new InvalidArgumentException('Carton ' . ($num !== null ? "$num " : '') . 'introuvable sur votre site.');
+    if ($k['statut'] === 'en_utilisation') throw new InvalidArgumentException("Le carton {$k['numero']} est déjà en utilisation.");
+    if ($k['statut'] !== 'en_stock')
+        throw new InvalidArgumentException("Carton {$k['numero']} : " . mb_strtolower(PMC_STATUTS[$k['statut']] ?? $k['statut']) . ', il ne peut pas être mis en utilisation.');
+    if ($k['commande_ligne_id'] && !db_fetch_value("SELECT 1 FROM pmma_cartons k WHERE k.id = ? AND " . pmc_sql_libre('k'), [(int)$k['id']])) {
+        $cmd = db_fetch_value("SELECT c.numero_commande FROM commande_lignes cl JOIN commandes c ON c.id = cl.commande_id WHERE cl.id = ?",
+            [(int)$k['commande_ligne_id']]);
+        throw new InvalidArgumentException("Le carton {$k['numero']} est réservé pour la commande $cmd : il ne peut pas être ouvert.");
+    }
+    $k['site_nom'] = (string)db_fetch_value("SELECT nom FROM sites WHERE id = ?", [(int)$k['site_id']]);
+    _pmc_ouvrir($k, $user_id, "Mis en utilisation à {$k['site_nom']}");
+    return $k;
+}
+
+/** Annule une mise en utilisation tant que rien n'a été pris dans le carton. Transaction de l'appelant. */
+function pmc_remettre_scelle(int $carton_id, int $site_force, ?int $user_id): array {
+    if (!pmc_util_pret()) throw new InvalidArgumentException('Migration migration_pmma_cartons_utilisation.sql non jouée sur cette base.');
+    $k = db_fetch_one("SELECT * FROM pmma_cartons WHERE id = ? FOR UPDATE", [$carton_id]);
+    if (!$k || ($site_force && (int)$k['site_id'] !== $site_force)) throw new InvalidArgumentException('Carton introuvable sur votre site.');
+    if ($k['statut'] !== 'en_utilisation') throw new InvalidArgumentException("Le carton {$k['numero']} n'est pas en utilisation.");
+    if ((int)($k['restant'] ?? $k['quantite']) !== (int)$k['quantite'])
+        throw new InvalidArgumentException("Le carton {$k['numero']} est déjà entamé ({$k['restant']} sur {$k['quantite']}) : il ne peut plus redevenir scellé.");
+    db_query("UPDATE pmma_cartons SET statut = 'en_stock', restant = NULL, ouvert_at = NULL, ouvert_par = NULL, maj_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [$carton_id]);
+    pmc_mvt($carton_id, 'remis_scelle', (int)$k['site_id'], null, 'Mise en utilisation annulée', $user_id);
+    return $k;
+}
+
+/** Cartons en utilisation d'un site, par type (point journalier). */
+function pmc_en_utilisation(int $site_id): array {
+    if (!pmc_util_pret()) return [];
+    $out = [];
+    foreach (db_fetch_all("SELECT numero, type_pmma, quantite, COALESCE(restant, quantite) AS restant FROM pmma_cartons
+                            WHERE site_id = ? AND statut = 'en_utilisation' ORDER BY ouvert_at, id", [$site_id]) as $k)
+        $out[$k['type_pmma']][] = $k;
+    return $out;
 }
 
 /** Type de PMMA d'une ligne de commande (null si ce n'est pas du PMMA du catalogue). */

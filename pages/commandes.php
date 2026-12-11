@@ -3823,7 +3823,12 @@ function majCartonsPrep(i, ajusterQte){
       <button type="button" onclick="retirerCartonPrep(${i},'${escB(n)}')" aria-label="Retirer le carton ${escB(n)}" style="border:none;background:none;cursor:pointer;color:#3730A3;padding:0;line-height:1">×</button></span>`).join('');
   const unites = prepCartons[i].reduce((t, n) => t + (parNum[n] || 0), 0);
   const q = document.querySelector(`.prep-qte[data-idx="${i}"]`);
-  if (ajusterQte && q && unites > 0) { q.value = Math.min(l.quantite, Math.ceil(unites / l.pmc.unites_par)); majMotifPrep(i); }
+  // La quantité ne baisse jamais d'elle-même (le reste part hors carton) ;
+  // elle monte seulement pour couvrir les cartons scannés, sans dépasser la commande.
+  if (ajusterQte && q) {
+    const couvre = Math.min(l.quantite, Math.ceil(unites / l.pmc.unites_par));
+    if (couvre > (parseInt(q.value) || 0)) { q.value = couvre; majMotifPrep(i); }
+  }
   const besoin = q ? (parseInt(q.value) || 0) * l.pmc.unites_par : 0;
   const info = document.getElementById('prepCartInfo' + i);
   if (!info) return;
@@ -5119,7 +5124,7 @@ async function receptionner(id, numero){
     const cartons = (l.cartons || []).length ? `<div style="font-size:12.5px;color:var(--muted);margin:6px 0 4px">Cartons numérotés : décochez ceux qui ne sont pas arrivés.</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:4px">${l.cartons.map(k =>
           `<label style="display:flex;align-items:center;gap:6px;font-family:monospace;font-size:13px;cursor:pointer">
-             <input type="checkbox" class="rec-cart" data-ligne="${l.id}" data-qte="${k.quantite}" value="${k.id}" checked onchange="majReceptionCartons(${l.id})"> ${esc(k.numero)}</label>`).join('')}</div>` : '';
+             <input type="checkbox" class="rec-cart" data-ligne="${l.id}" data-qte="${k.quantite}" value="${k.id}" checked onchange="majReceptionCartons(${l.id})" aria-label="Carton ${esc(k.numero)} reçu"> ${esc(k.numero)}</label>`).join('')}</div>` : '';
     if (l.bobines.length) {
       corps = `<div style="font-size:12.5px;color:var(--muted);margin:6px 0 4px">Décochez les rouleaux qui ne sont pas arrivés :</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px 14px">${l.bobines.map(b =>
