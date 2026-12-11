@@ -747,6 +747,15 @@ include __DIR__ . '/../templates/header.php';
 .mbody{padding:22px}
 .mfoot{padding:12px 22px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:10px;position:sticky;bottom:0;background:white}
 .pmma-tabs{display:flex;gap:6px;border-bottom:2px solid var(--border);margin-bottom:18px}
+.entree-mode{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+.entree-mode label{display:block;cursor:pointer}
+.entree-mode input{position:absolute;opacity:0;pointer-events:none}
+.entree-mode span{display:block;border:1.5px solid var(--border);border-radius:10px;padding:10px 12px;font-size:13.5px;font-weight:700;color:var(--navy);transition:border-color .15s,background .15s}
+.entree-mode span small{display:block;font-size:11.5px;font-weight:400;color:#475569;margin-top:2px}
+.entree-mode input:checked + span{border-color:var(--blue);background:#EFF6FF}
+.entree-mode input:focus-visible + span{outline:2px solid var(--blue);outline-offset:2px}
+#btnEntree:disabled{opacity:.45;cursor:not-allowed}
+@media (max-width:520px){.entree-mode{grid-template-columns:1fr}}
 .pmma-tab-btn{background:none;border:none;padding:10px 16px;font-size:13px;font-weight:700;color:var(--muted);cursor:pointer;border-bottom:3px solid transparent;margin-bottom:-2px;display:flex;align-items:center;gap:6px}
 .pmma-tab-btn.active{color:var(--navy);border-bottom-color:var(--blue)}
 .pmma-tab-panel{display:none}
@@ -781,14 +790,9 @@ include __DIR__ . '/../templates/header.php';
     </a>
     <?php endif; ?>
     <?php if ($can_saisie): ?>
-    <button class="btn btn-primary" style="font-size:13px" onclick="document.getElementById('mEntree').classList.add('open')">
+    <button class="btn btn-primary" style="font-size:13px" onclick="ouvrirEntree()">
       <i class="ph-duotone ph-download-simple"></i> Entrée PMMA
     </button>
-    <?php if ($pmc_ok): ?>
-    <button class="btn btn-primary" style="font-size:13px" onclick="ouvrirEntreeCartons()">
-      <i class="ph-duotone ph-barcode"></i> Entrée de cartons
-    </button>
-    <?php endif; ?>
     <button class="btn" onclick="document.getElementById('mSortie').classList.add('open')"
       style="background:#e8f4f9;color:var(--blue);border:1.5px solid var(--blue);font-size:13px">
       <i class="ph-duotone ph-upload-simple"></i> Sortie PMMA
@@ -1155,7 +1159,7 @@ include __DIR__ . '/../templates/header.php';
     <?php if (!$cartons): ?>
     <div style="text-align:center;padding:30px;color:var(--muted)">
       Aucun carton<?= ($c_q !== '' || $c_type !== '' || $c_site || $c_statut !== 'actifs') ? ' pour ces critères' : ' enregistré' ?>.
-      <?php if ($can_saisie && !$cartons_total): ?><br>Enregistrez une livraison avec « Entrée de cartons ».<?php endif; ?>
+      <?php if ($can_saisie && !$cartons_total): ?><br>Enregistrez une livraison avec « Entrée PMMA », choix « Cartons numérotés ».<?php endif; ?>
     </div>
     <?php else: ?>
     <div class="table-wrap">
@@ -1229,44 +1233,6 @@ include __DIR__ . '/../templates/header.php';
   </div>
 </div>
 
-<?php if ($can_saisie): ?>
-<!-- MODAL ENTRÉE DE CARTONS -->
-<div class="modal-overlay" id="mCartons">
-  <div class="modal" style="max-width:620px;width:96vw">
-    <div class="mhdr">
-      <h3><i class="ph-duotone ph-barcode"></i> Entrée de cartons numérotés</h3>
-      <button class="mclose" onclick="document.getElementById('mCartons').classList.remove('open')" aria-label="Fermer"><i class="ph ph-x" aria-hidden="true"></i></button>
-    </div>
-    <div class="mbody">
-      <p style="font-size:12.5px;color:#475569;margin:0 0 14px">Scannez le premier et le dernier carton de la livraison : tous les numéros entre les deux sont enregistrés.
-        Le type et la quantité se lisent dans le numéro (FA-<strong>D50</strong>-1226-0001 : PMMA de série D, 50 unités).</p>
-      <div id="alertCartons"></div>
-      <div class="form-group" style="margin-bottom:12px"><label for="cSiteId">Site qui reçoit *</label>
-        <select class="form-control" id="cSiteId" onchange="cartonsModifies()">
-          <option value="">— Sélectionner —</option>
-          <?php foreach ($sites_appro as $s): ?><option value="<?= (int)$s['id'] ?>"><?= h($s['nom']) ?></option><?php endforeach; ?>
-        </select>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
-        <div class="form-group"><label for="cPremier">Premier carton *</label>
-          <input class="form-control" id="cPremier" placeholder="FA-D50-1226-0001" autocomplete="off" style="font-family:monospace" oninput="cartonsModifies()"
-            onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('cDernier').focus();}"></div>
-        <div class="form-group"><label for="cDernier">Dernier carton <span style="font-weight:400;color:var(--muted)">(vide : un seul)</span></label>
-          <input class="form-control" id="cDernier" placeholder="FA-D50-1226-0040" autocomplete="off" style="font-family:monospace" oninput="cartonsModifies()"
-            onkeydown="if(event.key==='Enter'){event.preventDefault();apercuCartons();}"></div>
-      </div>
-      <div class="form-group"><label for="cNotes">Notes</label>
-        <input class="form-control" id="cNotes" maxlength="150" placeholder="N° de BL, commande fournisseur…"></div>
-      <div id="cApercu" role="status" aria-live="polite" style="margin-top:12px"></div>
-    </div>
-    <div class="mfoot">
-      <button class="btn btn-secondary" onclick="document.getElementById('mCartons').classList.remove('open')">Annuler</button>
-      <button class="btn btn-secondary" onclick="apercuCartons()"><i class="ph ph-magnifying-glass" aria-hidden="true"></i> Vérifier</button>
-      <button class="btn btn-primary" id="btnCartons" onclick="enregistrerCartons(this)" disabled><i class="ph ph-check-circle" aria-hidden="true"></i> Enregistrer</button>
-    </div>
-  </div>
-</div>
-<?php endif; ?>
 <?php endif; ?>
 
 <?php if ($can_saisie): ?>
@@ -1279,42 +1245,67 @@ include __DIR__ . '/../templates/header.php';
     </div>
     <div class="mbody">
       <div id="alertEntree"></div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px">
-        <?php if (!$site_force): ?>
-        <div class="form-group"><label>Site *</label>
-          <select class="form-control" id="eSiteId">
-            <option value="">— Sélectionner —</option>
-            <?php foreach ($sites_appro as $s): ?><option value="<?= $s['id'] ?>"><?= h($s['nom']) ?></option><?php endforeach; ?>
-          </select>
-        </div>
-        <?php else: ?><input type="hidden" id="eSiteId" value="<?= $site_force ?>"><?php endif; ?>
-        <div class="form-group"><label>Type PMMA</label>
-          <select class="form-control" id="eTypePmma" onchange="majCartonsHint('e')">
-            <option value="">— choisir —</option>
-            <?php foreach ($types_connus as $t): ?>
-            <option value="<?= h($t) ?>" data-cap="<?= $type_capacites[$t] ?? capacite_carton_pmma($t) ?>"><?= h($t) ?><?php
-              if (isset($catalogue_pmma[$t])):
-                ?> — carton de <?= (int)$catalogue_pmma[$t]['unites_par_carton'] ?><?php
-              endif; ?></option>
-            <?php endforeach; ?>
-          </select>
-        </div>
-      </div>
-      <div class="form-group" style="margin-bottom:14px"><label>Quantité * <span style="font-weight:400;color:var(--muted)">(en unités)</span></label>
-        <input type="number" class="form-control" id="eQteEntree" min="1" value="1" oninput="majCartonsHint('e')">
-        <div id="eQteCartonsHint" style="font-size:12px;color:var(--muted);margin-top:4px"></div>
-      </div>
-      <div class="form-group"><label>Notes</label>
-        <input type="text" class="form-control" id="eNotesEntree" placeholder="Fournisseur, N° BL…">
-      </div>
       <?php if ($pmc_ok): ?>
-      <div style="font-size:12px;color:#475569;margin-top:10px"><i class="ph ph-barcode" aria-hidden="true"></i>
-        Cartons avec un numéro de série : utilisez plutôt « Entrée de cartons », qui suit chaque carton jusqu'au site.</div>
+      <div class="entree-mode" role="radiogroup" aria-label="Type d'entrée">
+        <label><input type="radio" name="eMode" value="cartons" onchange="modeEntree(this.value)">
+          <span><i class="ph-duotone ph-barcode" aria-hidden="true"></i> Cartons numérotés<small>Scan des numéros de série, suivi jusqu'au site</small></span></label>
+        <label><input type="radio" name="eMode" value="vrac" onchange="modeEntree(this.value)">
+          <span><i class="ph-duotone ph-package" aria-hidden="true"></i> Sans numéro<small>Quantité en unités, par type</small></span></label>
+      </div>
       <?php endif; ?>
+      <?php if (!$site_force): ?>
+      <div class="form-group" style="margin-bottom:14px"><label for="eSiteId">Site qui reçoit *</label>
+        <select class="form-control" id="eSiteId" onchange="cartonsModifies()">
+          <option value="">— Sélectionner —</option>
+          <?php foreach ($sites_appro as $s): ?><option value="<?= (int)$s['id'] ?>"><?= h($s['nom']) ?></option><?php endforeach; ?>
+        </select>
+      </div>
+      <?php else: ?><input type="hidden" id="eSiteId" value="<?= (int)$site_force ?>"><?php endif; ?>
+
+      <div id="eBlocVrac">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px">
+          <div class="form-group"><label for="eTypePmma">Type PMMA *</label>
+            <select class="form-control" id="eTypePmma" onchange="majCartonsHint('e')">
+              <option value="">— choisir —</option>
+              <?php foreach ($types_connus as $t): ?>
+              <option value="<?= h($t) ?>" data-cap="<?= $type_capacites[$t] ?? capacite_carton_pmma($t) ?>"><?= h($t) ?><?php
+                if (isset($catalogue_pmma[$t])):
+                  ?> — carton de <?= (int)$catalogue_pmma[$t]['unites_par_carton'] ?><?php
+                endif; ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
+          <div class="form-group"><label for="eQteEntree">Quantité * <span style="font-weight:400;color:var(--muted)">(en unités)</span></label>
+            <input type="number" class="form-control" id="eQteEntree" min="1" value="1" oninput="majCartonsHint('e')">
+            <div id="eQteCartonsHint" style="font-size:12px;color:var(--muted);margin-top:4px"></div>
+          </div>
+        </div>
+      </div>
+
+      <?php if ($pmc_ok): ?>
+      <div id="eBlocCartons" hidden>
+        <p style="font-size:12.5px;color:#475569;margin:0 0 12px">Scannez le premier et le dernier carton de la livraison : tous les numéros entre les deux sont enregistrés.
+          Le type et la quantité se lisent dans le numéro (FA-<strong>D50</strong>-1226-0001 : PMMA de série D, 50 unités).</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+          <div class="form-group"><label for="cPremier">Premier carton *</label>
+            <input class="form-control" id="cPremier" placeholder="FA-D50-1226-0001" autocomplete="off" style="font-family:monospace" oninput="cartonsModifies()"
+              onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('cDernier').focus();}"></div>
+          <div class="form-group"><label for="cDernier">Dernier carton <span style="font-weight:400;color:var(--muted)">(vide : un seul)</span></label>
+            <input class="form-control" id="cDernier" placeholder="FA-D50-1226-0040" autocomplete="off" style="font-family:monospace" oninput="cartonsModifies()"
+              onkeydown="if(event.key==='Enter'){event.preventDefault();apercuCartons();}"></div>
+        </div>
+      </div>
+      <?php endif; ?>
+
+      <div class="form-group"><label for="eNotesEntree">Notes</label>
+        <input type="text" class="form-control" id="eNotesEntree" maxlength="150" placeholder="Fournisseur, N° BL…">
+      </div>
+      <div id="cApercu" role="status" aria-live="polite" style="margin-top:12px"></div>
     </div>
     <div class="mfoot">
       <button class="btn btn-secondary" onclick="document.getElementById('mEntree').classList.remove('open')">Annuler</button>
-      <button class="btn btn-primary" onclick="enregistrerEntree()">Enregistrer</button>
+      <?php if ($pmc_ok): ?><button class="btn btn-secondary" id="btnVerifier" onclick="apercuCartons()" hidden><i class="ph ph-magnifying-glass" aria-hidden="true"></i> Vérifier</button><?php endif; ?>
+      <button class="btn btn-primary" id="btnEntree" onclick="validerEntree(this)"><i class="ph ph-check-circle" aria-hidden="true"></i> Enregistrer</button>
     </div>
   </div>
 </div>
@@ -1479,39 +1470,60 @@ async function enregistrerSortie(){
     if(r.success){toast(r.message,'success');document.getElementById('mSortie').classList.remove('open');setTimeout(()=>location.reload(),800);}
     else afficherAlerte('alertSortie', r.message, 'danger');
 }
-function ouvrirEntreeCartons(){
-    document.getElementById('alertCartons').innerHTML = '';
+// Entrée PMMA : cartons numérotés (scan, aperçu puis enregistrement) ou
+// quantité sans numéro. Le dernier choix est retenu sur le poste.
+let entreeMode = 'vrac';
+function ouvrirEntree(){
+    document.getElementById('alertEntree').innerHTML = '';
     document.getElementById('cApercu').innerHTML = '';
-    document.getElementById('btnCartons').disabled = true;
-    document.getElementById('mCartons').classList.add('open');
-    setTimeout(() => document.getElementById('cPremier').focus(), 50);
+    let m = 'vrac';
+    try { m = localStorage.getItem('pmmaEntreeMode') || 'cartons'; } catch (e) {}
+    modeEntree(m);
+    document.getElementById('mEntree').classList.add('open');
 }
+function modeEntree(m){
+    const blocC = document.getElementById('eBlocCartons');
+    entreeMode = (m === 'cartons' && blocC) ? 'cartons' : 'vrac';
+    document.querySelectorAll('input[name="eMode"]').forEach(r => { r.checked = r.value === entreeMode; });
+    document.getElementById('eBlocVrac').hidden = entreeMode === 'cartons';
+    if (blocC) blocC.hidden = entreeMode !== 'cartons';
+    const v = document.getElementById('btnVerifier');
+    if (v) v.hidden = entreeMode !== 'cartons';
+    document.getElementById('alertEntree').innerHTML = '';
+    cartonsModifies();
+    try { localStorage.setItem('pmmaEntreeMode', entreeMode); } catch (e) {}
+    setTimeout(() => document.getElementById(entreeMode === 'cartons' ? 'cPremier' : 'eTypePmma')?.focus(), 50);
+}
+// Mode cartons : « Enregistrer » ne s'active qu'après la vérification.
 function cartonsModifies(){
-    document.getElementById('btnCartons').disabled = true;
+    document.getElementById('btnEntree').disabled = entreeMode === 'cartons';
     document.getElementById('cApercu').innerHTML = '';
+}
+function validerEntree(btn){
+    return entreeMode === 'cartons' ? enregistrerCartons(btn) : enregistrerEntree();
 }
 function donneesCartons(action){
-    return {action, site_id:document.getElementById('cSiteId').value, premier:document.getElementById('cPremier').value,
-            dernier:document.getElementById('cDernier').value, notes:document.getElementById('cNotes').value};
+    return {action, site_id:document.getElementById('eSiteId').value, premier:document.getElementById('cPremier').value,
+            dernier:document.getElementById('cDernier').value, notes:document.getElementById('eNotesEntree').value};
 }
 async function apercuCartons(){
-    document.getElementById('alertCartons').innerHTML = '';
+    document.getElementById('alertEntree').innerHTML = '';
     const r = await ap(donneesCartons('carton_apercu'));
-    if (!r.success) { afficherAlerte('alertCartons', r.message, 'danger'); return; }
+    if (!r.success) { afficherAlerte('alertEntree', r.message, 'danger'); return; }
     const a = r.data;
     document.getElementById('cApercu').innerHTML =
       `<div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;padding:12px 14px;font-size:13px;color:#14532D">
          <strong>${a.nb} carton(s)</strong> de PMMA ${escP(a.type)}, ${a.quantite} unités chacun : <strong>${a.unites} unités</strong> à ${escP(a.site)}.<br>
          <span style="font-family:monospace">${escP(a.premier)}${a.nb > 1 ? ' → ' + escP(a.dernier) : ''}</span> · ${escP(a.fournisseur)} · entrée ${escP(a.mois)}
        </div>`;
-    document.getElementById('btnCartons').disabled = false;
+    document.getElementById('btnEntree').disabled = false;
 }
 async function enregistrerCartons(btn){
     btn.disabled = true;
     const r = await ap(donneesCartons('carton_entree'));
-    if (!r.success) { afficherAlerte('alertCartons', r.message, 'danger'); return; }
+    if (!r.success) { afficherAlerte('alertEntree', r.message, 'danger'); return; }
     toast(r.message, 'success');
-    document.getElementById('mCartons').classList.remove('open');
+    document.getElementById('mEntree').classList.remove('open');
     setTimeout(() => { location.href = location.pathname + '?onglet=cartons'; }, 800);
 }
 async function ajouterFournisseur(){
@@ -1524,7 +1536,7 @@ async function basculerFournisseur(code){
     toast(r.message, r.success ? 'success' : 'error');
     if (r.success) setTimeout(() => { location.href = location.pathname + '?onglet=cartons'; }, 700);
 }
-['mEntree','mSortie','mCartons'].forEach(id=>document.getElementById(id)?.addEventListener('click',e=>{
+['mEntree','mSortie'].forEach(id=>document.getElementById(id)?.addEventListener('click',e=>{
     if(e.target===e.currentTarget) e.currentTarget.classList.remove('open');
 }));
 <?php endif; ?>
