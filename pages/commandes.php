@@ -1320,8 +1320,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
             $soeurs = db_fetch_all(
                 "SELECT * FROM commande_lignes
                   WHERE commande_id=? AND statut_ligne='valide' AND prepare_at IS NULL AND quantite > 0
-                    AND type_article=? AND article_id <=> ? AND libelle=? AND unite=? AND prix_unitaire=?
-                    AND feb_ligne_id <=> ? AND ligne_origine_id <=> ?
+                    AND type_article=? AND article_id IS NOT DISTINCT FROM ? AND libelle=? AND unite=? AND prix_unitaire=?
+                    AND feb_ligne_id IS NOT DISTINCT FROM ? AND ligne_origine_id IS NOT DISTINCT FROM ?
                   ORDER BY id FOR UPDATE",
                 [(int)$cmd['id'], $l['type_article'], $l['article_id'], $l['libelle'], $l['unite'], $l['prix_unitaire'],
                  $l['feb_ligne_id'], $l['ligne_origine_id']]);
@@ -2348,7 +2348,7 @@ $commandes = db_fetch_all(
      LEFT JOIN users u ON u.id=c.created_by
      LEFT JOIN commande_lignes l ON l.commande_id=c.id
      WHERE ".implode(' AND ',$where)."
-     GROUP BY c.id, s.nom, u.prenom, u.nom" . ($cis_ok ? ", src.nom, co.numero_commande" : "") . " ORDER BY $ordre_sql, c.created_at DESC, c.id DESC LIMIT 100",
+     GROUP BY c.id, s.nom, s.type, u.prenom, u.nom" . ($cis_ok ? ", src.nom, co.numero_commande" : "") . " ORDER BY $ordre_sql, c.created_at DESC, c.id DESC LIMIT 100",
     $params
 );
 // Écarts de réception encore ouverts, par commande (badge + action du gestionnaire).
