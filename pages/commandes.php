@@ -5090,6 +5090,7 @@ function onTypeChange(){
   if (!liste.length && type.startsWith('equipement_')) {
     const fam = famillesEquip[type === 'equipement_informatique' ? 'informatique' : 'operationnel'] || '';
     sel.innerHTML = `<option value="">Aucun article de la famille « ${escB(fam)} »</option>`;
+    sel._sync?.();
     return;
   }
   liste.forEach(a=>{
@@ -5105,6 +5106,7 @@ function onTypeChange(){
       data-conso="${a.conso||0}"
       data-stock-site="${a.stock_site||0}">${escB(aff)}</option>`;
   });
+  sel._sync?.();   // liste rechargée : la saisie repart à vide
 }
 // Normalise une unité libre (base de données, souvent minuscule/accentuée)
 // vers l'une des 4 valeurs du menu déroulant — UNITE par défaut sinon.
@@ -5182,6 +5184,7 @@ function renderLignes(){
 }
 function suppLigne(i){lignes.splice(i,1);renderLignes();}
 function ouvrirNouvelle(){
+  selectRecherche('aArticle', 'Tapez le code ou le nom…');
   lignes=[];renderLignes();
   document.getElementById('cmdNotes').value='';
   document.getElementById('alertNouvelle').innerHTML='';
