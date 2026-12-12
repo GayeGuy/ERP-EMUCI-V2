@@ -15,6 +15,10 @@ require_once __DIR__ . '/db.php';
 
 /** Réglages connus : clé → [libellé, valeur par défaut]. */
 const APP_PARAMETRES = [
+    // Étape livreur des commandes (includes/commande_flux.php,
+    // cflux_livreur_actif()) : '0' = en attente, le gestionnaire de stock
+    // expédie lui-même les commandes prêtes.
+    'commandes_livreur'  => ['Livraison des commandes par un livreur', '1'],
     'brique_actif'       => ['Connexion à Brique active', '0'],
     'brique_url'         => ['Adresse de Brique', ''],
     'brique_utilisateur' => ['Compte de service Brique', ''],

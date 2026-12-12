@@ -658,6 +658,8 @@ function get_groupe_nav_items(string $slug): array {
         }
         // Item réservé à une fonction (option Acheteur / Magasin de la matrice).
         if (!empty($item['fonction']) && !($user && droit_fonction($item['fonction'], $user))) continue;
+        // Item réservé à certains rôles (liste blanche), ex. Réglages.
+        if (!empty($item['roles_only']) && !in_array($role, (array)$item['roles_only'], true)) continue;
         // Filtre rôles exclus (blacklist)
         if (!empty($item['roles_exclude']) && in_array($role, $item['roles_exclude'])) continue;
         // Tableau de bord sans aucun bloc pour ce rôle (ex. un rôle limité aux
