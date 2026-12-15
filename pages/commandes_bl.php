@@ -87,7 +87,10 @@ $w = ["c.statut IN ('en_cours_livraison','livree_site','recu','livre')"]; $p = [
 if ($f['site']) { $w[] = 'c.site_id = ?'; $p[] = $f['site']; }
 if ($f['du'])   { $w[] = 'CAST(COALESCE(c.recu_at, c.livraison_at) AS date) >= ?'; $p[] = $f['du']; }
 if ($f['au'])   { $w[] = 'CAST(COALESCE(c.recu_at, c.livraison_at) AS date) <= ?'; $p[] = $f['au']; }
-if ($f['q'] !== '') { $w[] = 'UPPER(c.numero_commande) LIKE ?'; $p[] = '%' . mb_strtoupper($f['q']) . '%'; }
+// « BS-… » : commandes dont un bon de sortie porte ce numéro.
+if ($f['q'] !== '' && bs_actif() && str_starts_with(mb_strtoupper($f['q']), 'BS')) {
+    $w[] = 'EXISTS (SELECT 1 FROM bons_sortie bs WHERE bs.commande_id = c.id AND UPPER(bs.numero) LIKE ?)'; $p[] = '%' . mb_strtoupper($f['q']) . '%';
+} elseif ($f['q'] !== '') { $w[] = 'UPPER(c.numero_commande) LIKE ?'; $p[] = '%' . mb_strtoupper($f['q']) . '%'; }
 $jb = $pret ? 'LEFT JOIN commande_bl b ON b.commande_id = c.id' : '';
 if ($f['bl'] === 'base' && $pret) $w[] = 'b.commande_id IS NOT NULL';
 if ($f['bl'] === 'manquant')      $w[] = "c.statut IN ('recu','livre')" . ($pret ? ' AND b.commande_id IS NULL' : '');
@@ -140,6 +143,26 @@ if ($lignes && bs_actif())
     foreach (db_fetch_all("SELECT commande_id, id, numero, photo FROM bons_sortie WHERE statut='signe' AND commande_id IN ("
                           . implode(',', array_map('intval', array_column($lignes, 'id'))) . ") ORDER BY numero") as $b)
         $bons_sortie[(int)$b['commande_id']][] = $b;
+// Bons de sortie des distributions d'articles (pages/articles.php), mêmes filtres.
+$bons_dist = [];
+if (bs_dist_actif()) {
+    $wd = ["b.origine='distribution'", "b.statut='signe'"]; $pd = [];
+    if ($f['site']) { $wd[] = 'b.destinataire_id = ?'; $pd[] = $f['site']; }
+    if ($f['du'])   { $wd[] = 'b.signe_at >= ?'; $pd[] = $f['du'] . ' 00:00:00'; }
+    if ($f['au'])   { $wd[] = 'b.signe_at <= ?'; $pd[] = $f['au'] . ' 23:59:59'; }
+    if ($f['q'] !== '' && str_starts_with(mb_strtoupper($f['q']), 'BS')) { $wd[] = 'UPPER(b.numero) LIKE ?'; $pd[] = '%' . mb_strtoupper($f['q']) . '%'; }
+    elseif ($f['q'] !== '') $wd[] = '1=0';
+    $bons_dist = db_fetch_all(
+        "SELECT b.id, b.numero, b.photo, b.remis_a, b.signe_at, d.nom AS site_nom, s.nom AS depot_nom,
+                CONCAT(u.prenom, ' ', u.nom) AS signe_par_nom,
+                (SELECT STRING_AGG(bl.libelle || ' × ' || bl.quantite, ' · ') FROM bons_sortie_lignes bl WHERE bl.bon_id = b.id) AS contenu
+           FROM bons_sortie b
+           LEFT JOIN sites d ON d.id = b.destinataire_id
+           LEFT JOIN sites s ON s.id = b.depot_id
+           LEFT JOIN users u ON u.id = b.signe_par
+          WHERE " . implode(' AND ', $wd) . "
+          ORDER BY b.signe_at DESC, b.id DESC LIMIT 300", $pd);
+}
 $sites = db_fetch_all("SELECT id, nom FROM sites WHERE actif=1 ORDER BY nom");
 $nb_disque = $pret ? (int)db_fetch_value("SELECT COUNT(*) FROM commandes c WHERE COALESCE(c.bl_reception, '') <> ''
                                           AND NOT EXISTS (SELECT 1 FROM commande_bl b WHERE b.commande_id = c.id)") : 0;
@@ -182,7 +205,7 @@ include __DIR__ . '/../templates/header.php';
     </select></label>
     <label>Du<input type="date" name="du" value="<?= h($f['du']) ?>"></label>
     <label>Au<input type="date" name="au" value="<?= h($f['au']) ?>"></label>
-    <label>N° de commande<input type="search" name="q" value="<?= h($f['q']) ?>" placeholder="CMD-…"></label>
+    <label>N° de commande ou de bon<input type="search" name="q" value="<?= h($f['q']) ?>" placeholder="CMD-… ou BS-…"></label>
     <label>BL signé<select name="bl"><option value="">Tous</option>
       <option value="base" <?= $f['bl'] === 'base' ? 'selected' : '' ?>>Archivé</option>
       <option value="manquant" <?= $f['bl'] === 'manquant' ? 'selected' : '' ?>>Manquant</option></select></label>
@@ -219,6 +242,30 @@ include __DIR__ . '/../templates/header.php';
     </tbody>
   </table>
   </div>
+<?php if (bs_dist_actif()): ?>
+  <h3 style="font-size:14px;color:var(--navy);margin:22px 0 4px">Bons de sortie des distributions d'articles</h3>
+  <p class="bl-aide">Un bon par dépôt d'où sort le stock, enregistré à la validation de la distribution (onglet Articles → Distribution site).
+    La photo du bon signé y est facultative ; le bon de livraison est joint à la distribution.</p>
+  <div class="table-wrap">
+  <table class="bl-table">
+    <thead><tr><th>Bon de sortie</th><th>Dépôt</th><th>Site</th><th>Articles</th><th>Validé</th><th>Remis à</th></tr></thead>
+    <tbody>
+    <?php foreach ($bons_dist as $b): ?>
+      <tr>
+        <td style="white-space:nowrap"><a target="_blank" rel="noopener" href="articles.php?bs=<?= (int)$b['id'] ?>"><strong><?= h($b['numero']) ?></strong></a>
+          <?php if ($b['photo']): ?><div class="bl-sub"><a target="_blank" rel="noopener" href="<?= h(upload_url($b['photo'], 'bl')) ?>">photo signée</a></div><?php endif; ?></td>
+        <td><?= h($b['depot_nom'] ?? 'Stock central') ?></td>
+        <td><?= h($b['site_nom'] ?? '—') ?></td>
+        <td><?= h($b['contenu'] ?? '') ?></td>
+        <td><?= h(fmt_datetime($b['signe_at'])) ?><div class="bl-sub"><?= h(trim((string)$b['signe_par_nom'])) ?></div></td>
+        <td><?= h($b['remis_a'] ?? '—') ?></td>
+      </tr>
+    <?php endforeach; ?>
+    <?php if (!$bons_dist): ?><tr><td colspan="6" style="text-align:center;color:#64748b;padding:24px">Aucun bon de sortie de distribution pour ces filtres.</td></tr><?php endif; ?>
+    </tbody>
+  </table>
+  </div>
+<?php endif; ?>
 </div>
 
 <script>

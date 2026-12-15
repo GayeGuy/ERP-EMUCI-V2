@@ -12,6 +12,7 @@ require_once __DIR__ . '/../includes/notifications.php';
 require_once __DIR__ . '/../includes/upload.php';
 require_once __DIR__ . '/../includes/achats.php';
 require_once __DIR__ . '/../includes/articles_equipements.php';
+require_once __DIR__ . '/../includes/bons_sortie.php';
 
 require_auth();
 require_permission('consommables', 'can_read');
@@ -20,6 +21,22 @@ $user        = current_user();
 $role_slug   = $user['role_slug'] ?? '';
 $page_title  = 'Articles';
 $active_page = 'consommables';
+
+// ── Bon de sortie d'une distribution (PDF) : ?bs=<id> ou ?bs_num=<numéro>.
+//    Coordinateur : bons de son site seulement.
+if ((isset($_GET['bs']) || isset($_GET['bs_num'])) && bs_dist_actif()) {
+    $bs_id = isset($_GET['bs']) ? (int)$_GET['bs']
+           : (int)db_fetch_value("SELECT id FROM bons_sortie WHERE numero=? AND origine='distribution'", [trim((string)$_GET['bs_num'])]);
+    $b = $bs_id ? bs_lire($bs_id) : null;
+    if (!$b || ($b['origine'] ?? '') !== 'distribution'
+        || ($role_slug === 'coordinateur_site' && (int)($b['destinataire_id'] ?? 0) !== (int)($user['site_id'] ?? 0))) {
+        http_response_code(404);
+        include __DIR__ . '/../templates/403.php';
+        exit;
+    }
+    audit_log($user['id'], 'EXPORT', 'articles', (int)($b['article_id'] ?? 0), "Bon de sortie {$b['numero']} (PDF)");
+    bs_pdf($b);
+}
 
 // Stock central (articles.stock_global) = stock des dépôts : sites de type
 // « magasin » et « entrepôt ». Les commandes internes expédient déjà depuis ces
@@ -362,6 +379,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         }
     }
 
+    // ── BONS DE SORTIE d'une distribution, imprimés avant de la valider
+    //    (facultatif) : un par dépôt d'où sortira le stock.
+    if ($action === 'bs_distribution') {
+        require_permission('consommables', 'can_create');
+        if (!bs_dist_actif()) json_response(false, "Les bons de sortie des distributions ne sont pas encore installés (migration bons_sortie_distribution).");
+        $article_id = (int)($_POST['article_id'] ?? 0);
+        $site_id    = (int)($_POST['site_id']    ?? 0);
+        $qte        = (int)($_POST['quantite']   ?? 0);
+        if (!$article_id || !$site_id || $qte <= 0) json_response(false, 'Article, site et quantité (> 0) obligatoires.');
+        $article = db_fetch_one("SELECT * FROM articles WHERE id=?", [$article_id]);
+        if (!$article) json_response(false, 'Article introuvable.');
+        $site_dest = db_fetch_one("SELECT type, actif FROM sites WHERE id=?", [$site_id]);
+        if (!$site_dest || !(int)$site_dest['actif']) json_response(false, 'Site introuvable ou inactif.');
+        if (in_array($site_dest['type'], ['magasin', 'entrepot'], true))
+            json_response(false, "Un magasin ou un entrepôt ne peut pas être destinataire d'une distribution.");
+        if ((int)$article['stock_global'] < $qte)
+            json_response(false, "Stock insuffisant. Disponible : {$article['stock_global']} {$article['unite']}(s).");
+        db_begin();
+        try {
+            $bons = bs_dist_emettre($article, $site_id, $qte, (int)$user['id']);
+            db_commit();
+        } catch (Throwable $e) {
+            db_rollback();
+            json_response(false, 'Erreur : ' . $e->getMessage());
+        }
+        audit_log($user['id'], 'CREATE', 'articles', $article_id,
+            'Bon(s) de sortie imprimé(s) pour une distribution : ' . implode(', ', array_column($bons, 'numero')));
+        json_response(true, '', ['bons' => array_map(fn($b) => ['id' => (int)$b['id'], 'numero' => $b['numero'],
+            'depot_nom' => $b['depot_nom'], 'quantite' => (int)$b['quantite']], $bons)]);
+    }
+
     // ── DISTRIBUTION (sortie stock vers site)
     if ($action === 'distribution') {
         require_permission('consommables', 'can_create');
@@ -395,6 +443,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         $upload_bl = upload_document('fichier_bl', 'bl', 'bl_art_'.$article_id.'_site_'.$site_id, true);
         if (!$upload_bl['success']) json_response(false, $upload_bl['message']);
 
+        // Bons de sortie (sql/migration_bons_sortie_distribution.sql) : numéro
+        // automatique ; ceux imprimés avant de valider (facultatif) sont
+        // repris, avec la photo du bon signé si elle est jointe (facultative).
+        $bs_on      = bs_dist_actif();
+        $bs_imprim  = $bs_on ? array_values(array_filter(array_map('intval', explode(',', (string)($_POST['bs_ids'] ?? ''))))) : [];
+        $bs_remis_a = trim((string)($_POST['remis_a'] ?? ''));
+        $bs_photos  = [];
+        if ($bs_on) {
+            try { $bs_photos = bs_recevoir_photos($article_id, 'bs_dist_'); }
+            catch (Exception $e) { json_response(false, $e->getMessage()); }
+            // Une photo ne vaut que pour un bon présenté avec ce formulaire.
+            foreach (array_diff(array_keys($bs_photos), $bs_imprim) as $k) { bs_supprimer_photos([$bs_photos[$k]]); unset($bs_photos[$k]); }
+        }
+
         db_begin();
         try {
             // Stock relu sous verrou : le contrôle d'avant la transaction ne
@@ -402,7 +464,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
             $sg = (int)db_fetch_value("SELECT stock_global FROM articles WHERE id=? FOR UPDATE", [$article_id]);
             if ($sg < $qte) {
                 db_rollback();
+                bs_supprimer_photos($bs_photos);
                 json_response(false, "Stock insuffisant. Disponible : $sg {$article['unite']}(s).");
+            }
+            $bons_bs = [];
+            if ($bs_on) {
+                // Avant le débit : la répartition par dépôt est celle qui va sortir.
+                $bons_bs = bs_dist_preparer($article, $site_id, $qte, (int)$user['id'], $bs_imprim);
+                $bl = implode(', ', array_column($bons_bs, 'numero'));
             }
             $num_dist = 'DS-'.date('Ymd').'-'.str_pad(rand(1,999),3,'0',STR_PAD_LEFT);
 
@@ -467,6 +536,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
 
             // Mouvement stock
             $new_stock = (int)db_fetch_value("SELECT stock_global FROM articles WHERE id=?", [$article_id]);
+            if ($bons_bs) bs_dist_enregistrer($bons_bs, $bs_photos, (int)$user['id'], $bs_remis_a, $dist_id);
             if ((bool)db_fetch_value("SELECT to_regclass('public.mouvements_stock') IS NOT NULL")) {
                 db_query(
                     "INSERT INTO mouvements_stock (article_id,site_id,type_mouvement,quantite,solde_apres,reference,notes,created_by)
@@ -483,12 +553,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
             }
             audit_log($user['id'], 'CREATE', 'articles', $article_id,
                 "Distribution $qte {$article['unite']}(s) → site:$site_id (BL:{$upload_bl['filename']})"
+                . ($bons_bs ? ' — bon(s) de sortie ' . $bl : '')
                 . ($deb['manquant'] > 0 ? " — {$deb['manquant']} non couvert(s) par les stocks magasin et entrepôt" : ''));
             db_commit();
             json_response(true, "Distribution de $qte {$article['unite']}(s) enregistrée. Stock restant : $new_stock."
-                . ($equip_op ? " Équipements créés sur le site : " . count($nums_op) . '.' : ''));
+                . ($bons_bs ? ' Bon(s) de sortie : ' . $bl . '.' : '')
+                . ($equip_op ? " Équipements créés sur le site : " . count($nums_op) . '.' : ''),
+                ['bons' => array_map(fn($b) => ['id' => (int)$b['id'], 'numero' => $b['numero']], $bons_bs)]);
         } catch (Exception $e) {
             db_rollback();
+            bs_supprimer_photos($bs_photos);
             json_response(false, 'Erreur : ' . $e->getMessage());
         }
     }
@@ -732,6 +806,14 @@ include __DIR__ . '/../templates/header.php';
 .flux-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:20px;font-size:12px;font-weight:700}
 .flux-badge.reception{background:#e8f5e9;color:#2e7d32}
 .flux-badge.distribution{background:#e3f2fd;color:#1565c0}
+.bsd-box{border:1.5px solid var(--border);border-radius:10px;padding:12px 13px;margin-bottom:13px}
+.bsd-tete{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}
+.bsd-tete strong{font-size:13px;color:var(--navy)}
+.bsd-aide{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.45}
+.bsd-bon{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;border-top:1px solid var(--border);margin-top:10px;padding-top:10px;font-size:12.5px}
+.bsd-bon a{font-weight:700}
+.bsd-bon input[type=file]{font-size:12px;max-width:100%}
+.bsd-ref{font-size:11.5px;margin-top:2px}
 .flux-badge.sortie{background:#fff3e0;color:#b45309}
 </style>
 
@@ -1081,6 +1163,25 @@ include __DIR__ . '/../templates/header.php';
         <div id="distQteWarn" style="display:none" class="alert alert-danger">
           <i class="ph-duotone ph-warning"></i> Quantité supérieure au stock disponible !
         </div>
+        <?php if (bs_dist_actif()): ?>
+        <div class="form-row cols-2">
+          <div class="form-group"><label>Date</label>
+            <input type="date" class="form-control" id="distDate" value="<?= date('Y-m-d') ?>">
+          </div>
+          <div class="form-group"><label for="distRemisA">Remis à</label>
+            <input type="text" class="form-control" id="distRemisA" maxlength="150" placeholder="Personne qui emporte la marchandise">
+          </div>
+        </div>
+        <div class="bsd-box" id="distBS">
+          <div class="bsd-tete">
+            <div><strong>Bon de sortie</strong>
+              <div class="bsd-aide">Numéroté automatiquement, un par dépôt d'où sort le stock. Imprimez-le avant de valider pour le faire signer ;
+                la photo du bon signé est facultative.</div></div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnDistBS" onclick="imprimerBsDist()" style="white-space:nowrap"><i class="ph ph-printer" aria-hidden="true"></i> Préparer le bon</button>
+          </div>
+          <div id="distBSListe"></div>
+        </div>
+        <?php else: ?>
         <div class="form-row cols-2">
           <div class="form-group"><label>Date</label>
             <input type="date" class="form-control" id="distDate" value="<?= date('Y-m-d') ?>">
@@ -1089,6 +1190,7 @@ include __DIR__ . '/../templates/header.php';
             <input type="text" class="form-control" id="distBL" placeholder="BS-2025-001">
           </div>
         </div>
+        <?php endif; ?>
         <div class="form-group" style="background:#fff8e7;border:2px dashed #f59e0b;border-radius:10px;padding:13px;margin-bottom:13px">
           <label style="font-size:13px;font-weight:700;color:#b7791f;display:block;margin-bottom:6px">
             <i class="ph-duotone ph-paperclip"></i> Bon de livraison <span style="color:var(--danger-d)">*</span>
@@ -1154,7 +1256,11 @@ include __DIR__ . '/../templates/header.php';
               <?= $h['type_op']==='reception'?'+':'-' ?><?= fmt_number($h['quantite']) ?>
               <span style="font-size:12px;font-weight:400;color:var(--muted)"><?= $h['unite'] ?></span>
             </td>
-            <td style="font-size:12px"><?= $h['type_op']==='reception' ? h($h['ref1']??'—') : h($h['site_nom']??'—') ?><?= $h['type_op']==='sortie' && $h['notes'] ? '<div style="color:var(--muted)">' . h($h['notes']) . '</div>' : '' ?></td>
+            <td style="font-size:12px"><?= $h['type_op']==='reception' ? h($h['ref1']??'—') : h($h['site_nom']??'—') ?><?= $h['type_op']==='sortie' && $h['notes'] ? '<div style="color:var(--muted)">' . h($h['notes']) . '</div>' : '' ?>
+              <?php if ($h['type_op']==='distribution' && trim((string)$h['ref1']) !== ''): ?><div class="bsd-ref"><?php
+                foreach (array_map('trim', explode(',', (string)$h['ref1'])) as $i => $ref): ?><?= $i ? ', ' : '' ?><?php
+                  if (bs_dist_actif() && preg_match('/^BS-[A-Z0-9]+-\d{4}-\d{5}$/', $ref)): ?><a href="?bs_num=<?= urlencode($ref) ?>" target="_blank" rel="noopener"><?= h($ref) ?></a><?php
+                  else: ?><span style="color:var(--muted)"><?= h($ref) ?></span><?php endif; endforeach; ?></div><?php endif; ?></td>
             <td style="font-size:12px"><?= h($h['agent']??'—') ?></td>
           </tr>
         <?php endforeach; endif; ?>
@@ -1317,8 +1423,44 @@ function saveRec(){
     else afficherAlerte('recAlert', d.message, 'danger');
   });
 }
+// Bons de sortie imprimés pour la saisie en cours (périmés dès qu'elle change).
+let bsDist = [];
+const BS_DIST_URL = 'articles.php?bs=';
+const escHtml = v => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function bsDistRendre(){
+  const el = document.getElementById('distBSListe'); if(!el) return;
+  el.innerHTML = bsDist.map(b => `<div class="bsd-bon">
+      <span><strong>${escHtml(b.numero)}</strong> · ${escHtml(b.depot_nom)} · ${b.quantite}</span>
+      <a class="btn btn-secondary btn-sm" href="${BS_DIST_URL}${b.id}" target="_blank" rel="noopener"><i class="ph ph-printer" aria-hidden="true"></i> Imprimer</a>
+      <label style="font-size:12px;color:var(--muted)">Photo signée (facultatif)
+        <input type="file" id="bsdPhoto${b.id}" accept=".jpg,.jpeg,.png,.webp,.pdf" capture="environment"></label>
+    </div>`).join('');
+}
+function bsDistPerimer(){
+  if(!bsDist.length) return;
+  bsDist = []; bsDistRendre();
+  toast('Saisie modifiée : les bons imprimés ne valent plus, réimprimez-les si besoin.', 'warning');
+}
+function imprimerBsDist(){
+  const aid=document.getElementById('distArt').value, sid=document.getElementById('distSite').value, qte=document.getElementById('distQte').value;
+  if(!aid||!sid||!qte||parseInt(qte)<=0){ afficherAlerte('distAlert', 'Choisissez l\'article, le site et la quantité avant d\'imprimer le bon de sortie.', 'danger'); return; }
+  const btn=document.getElementById('btnDistBS'); btn.disabled=true;
+  ap({action:'bs_distribution', article_id:aid, site_id:sid, quantite:qte}).then(d=>{
+    btn.disabled=false;
+    if(!d.success){ afficherAlerte('distAlert', d.message, 'danger'); return; }
+    document.getElementById('distAlert').innerHTML='';
+    bsDist = d.data.bons; bsDistRendre();
+    // Un seul bon : ouvert directement. Plusieurs : le navigateur bloquerait
+    // les onglets suivants, chacun s'imprime depuis sa ligne.
+    if (bsDist.length === 1) window.open(BS_DIST_URL + bsDist[0].id, '_blank');
+    else toast(bsDist.length + ' bons de sortie (un par dépôt) : imprimez chacun depuis sa ligne.', 'info');
+  });
+}
+['distArt','distSite','distQte'].forEach(id => document.getElementById(id)?.addEventListener('change', bsDistPerimer));
+document.getElementById('distQte')?.addEventListener('input', bsDistPerimer);
 function resetDist(){
-  ['distArt','distSite','distBL','distNotes'].forEach(i=>document.getElementById(i).value='');
+  bsDist = []; bsDistRendre();
+  ['distArt','distSite','distBL','distRemisA','distNotes'].forEach(i=>{const e=document.getElementById(i); if(e) e.value='';});
   document.getElementById('distArt')._sync?.();
   ['distQte','distPrix'].forEach(i=>document.getElementById(i).value='');
   document.getElementById('distDate').value='<?= date('Y-m-d') ?>';
@@ -1344,7 +1486,13 @@ function saveDist(){
   fd.append('action','distribution'); fd.append('article_id',aid); fd.append('site_id',sid);
   fd.append('quantite',qte); fd.append('prix_unitaire',document.getElementById('distPrix').value||0);
   fd.append('date_livraison',document.getElementById('distDate').value);
-  fd.append('bon_livraison',document.getElementById('distBL').value);
+  const distBL=document.getElementById('distBL');
+  if(distBL) fd.append('bon_livraison',distBL.value);
+  if(document.getElementById('distBS')){
+    fd.append('remis_a',document.getElementById('distRemisA').value);
+    fd.append('bs_ids',bsDist.map(b=>b.id).join(','));
+    bsDist.forEach(b=>{const f=document.getElementById('bsdPhoto'+b.id); if(f&&f.files[0]) fd.append('photo_bs_'+b.id,f.files[0]);});
+  }
   fd.append('notes',document.getElementById('distNotes').value);
   fd.append('fichier_bl',fichierBL);
   fetch(window.location.href,{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'},body:fd})

@@ -440,6 +440,16 @@ type, unité, famille, seuil d'alerte, prix unitaire.
 - Le **stock central** d'un article est celui des sites de type **magasin**
   et **entrepôt**. La distribution sort d'abord du magasin, puis de
   l'entrepôt pour le reste.
+- **Bon de sortie d'une distribution.** Son numéro est automatique
+  (BS-<dépôt>-<année>-<n°>), un bon par dépôt d'où sort le stock. Une fois
+  l'article, le site et la quantité choisis, **Préparer le bon** l'émet :
+  imprimez-le, faites-le signer par la personne qui emporte la marchandise
+  (champ **Remis à**) et, si vous le souhaitez, joignez sa photo. Imprimer
+  et joindre la photo sont facultatifs : sans impression, le bon est émis à
+  la validation. Le **bon de livraison** reste obligatoire. Si l'article, le
+  site, la quantité ou le stock des dépôts change après l'impression, la
+  validation est refusée : préparez de nouveaux bons (les précédents sont
+  annulés, leur numéro est conservé).
 - Le **coordinateur** consulte le stock de son site et enregistre une
   **Sortie** (consommation, perte, casse, autre) ; il ne sort que du stock
   de son site, jamais au-delà.
@@ -646,7 +656,9 @@ décisions sont dans le journal d'audit.
 **Module Stock → Archives des BL et BS** (magasin, superviseurs,
 administration). Les commandes expédiées avec leurs bons de sortie signés
 (et leur photo), leur BL émis et leur BL signé, conservés en base. Filtres
-par site, période, numéro et BL manquant ; export ZIP des BL signés.
+par site, période, numéro (de commande ou de bon de sortie) et BL manquant ;
+export ZIP des BL signés. En dessous, les bons de sortie des
+**distributions d'articles**, avec leur photo quand elle a été jointe.
 
 ---
 

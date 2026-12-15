@@ -19,6 +19,12 @@
 //
 //  Numéro : BS-<code du dépôt>-<année>-<00001>, suivi par dépôt et par année.
 //  Schéma : sql/migration_bons_sortie.sql.
+//
+//  Distribution d'articles (pages/articles.php, bs_dist_*) : même numérotation,
+//  un bon par dépôt d'où sort le stock (magasin, puis entrepôt). L'impression
+//  avant validation et la photo du bon signé y sont facultatives (le bon de
+//  livraison reste la pièce exigée) ; le bon est enregistré à la validation.
+//  Schéma : sql/migration_bons_sortie_distribution.sql.
 // ============================================================
 
 require_once __DIR__ . '/db.php';
@@ -198,11 +204,12 @@ function bs_signer(array $bons, array $photos, int $uid, ?string $remis_a): void
  * Photos des bons signés envoyées avec l'enlèvement (champs photo_bs_<id>).
  * → [bon_id => nom du fichier], ou exception (fichiers déjà reçus supprimés).
  */
-function bs_recevoir_photos(int $cmd_id): array {
+function bs_recevoir_photos(int $ref_id, string $prefixe = 'bs_cmd_'): array {
     $photos = [];
     foreach (array_keys($_FILES) as $champ) {
         if (!preg_match('/^photo_bs_(\d+)$/', $champ, $m)) continue;
-        $up = upload_document($champ, 'bl', 'bs_cmd_' . $cmd_id . '_' . $m[1], true);
+        if (($_FILES[$champ]['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) continue;
+        $up = upload_document($champ, 'bl', $prefixe . $ref_id . '_' . $m[1], true);
         if (!$up['success']) {
             bs_supprimer_photos($photos);
             throw new Exception('Photo du bon de sortie : ' . $up['message']);
@@ -214,6 +221,134 @@ function bs_recevoir_photos(int $cmd_id): array {
 
 function bs_supprimer_photos(array $photos): void {
     foreach ($photos as $f) if ($f) upload_delete($f, 'bl');
+}
+
+// ── Distribution d'articles ─────────────────────────────────
+
+function bs_dist_actif(): bool {
+    static $ok = null;
+    return $ok ??= bs_actif() && db_colonne_existe('bons_sortie', 'destinataire_id');
+}
+
+/**
+ * D'où sortira la quantité distribuée : [depot_id (0 = stock central) => qté].
+ * Même ordre que le débit (ach_debiter_stock_magasin puis l'entrepôt,
+ * pages/articles.php) : magasins puis entrepôts, du plus fourni au moins
+ * fourni ; ce que les dépôts ne couvrent pas sort du stock central.
+ * $verrou : dans la transaction de la distribution, lignes de stock verrouillées.
+ */
+function bs_dist_repartition(int $article_id, int $qte, bool $verrou = false): array {
+    $r = []; $reste = $qte;
+    foreach (['magasin', 'entrepot'] as $type) {
+        if ($reste <= 0) break;
+        foreach (db_fetch_all(
+            "SELECT ss.site_id, ss.quantite FROM stock_site ss JOIN sites s ON s.id = ss.site_id
+              WHERE ss.article_id = ? AND s.type = ? AND s.actif = 1 AND ss.quantite > 0
+              ORDER BY ss.quantite DESC, ss.site_id" . ($verrou ? ' FOR UPDATE OF ss' : ''), [$article_id, $type]) as $st) {
+            if ($reste <= 0) break;
+            $q = min($reste, (int)$st['quantite']);
+            $r[(int)$st['site_id']] = $q;
+            $reste -= $q;
+        }
+    }
+    if ($reste > 0) $r[0] = $reste;
+    return $r;
+}
+
+/** Ce que porte chaque bon : [depot_id => ['empreinte' => …, 'lignes' => [une ligne]]]. */
+function bs_dist_groupes(array $article, int $site_id, int $qte, bool $verrou = false): array {
+    $g = [];
+    foreach (bs_dist_repartition((int)$article['id'], $qte, $verrou) as $dep => $q) {
+        $lignes = [['commande_ligne_id' => null,
+                    'libelle'  => trim('[' . $article['code'] . '] ' . $article['libelle']),
+                    'unite'    => (string)($article['unite'] ?? ''),
+                    'quantite' => $q, 'detail' => '']];
+        $g[$dep] = ['empreinte' => bs_empreinte($dep, ['site' => $site_id, 'article' => (int)$article['id'], 'lignes' => $lignes]),
+                    'lignes' => $lignes];
+    }
+    return $g;
+}
+
+/** Annule les bons de distribution émis et pas encore utilisés par cet utilisateur. */
+function bs_dist_annuler_emis(int $uid, string $motif, array $sauf = []): void {
+    db_query("UPDATE bons_sortie SET statut='annule', annule_at=NOW(), annule_motif=?
+               WHERE origine='distribution' AND statut='emis' AND emis_par=?"
+             . ($sauf ? ' AND id NOT IN (' . implode(',', array_map('intval', $sauf)) . ')' : ''),
+             [mb_substr($motif, 0, 255), $uid]);
+}
+
+function bs_dist_inserer(int $dep, array $grp, array $article, int $site_id, int $uid): int {
+    [$serie, $seq, $numero] = bs_prochain_numero($dep ?: null);
+    db_query("INSERT INTO bons_sortie (numero, serie, sequence, origine, depot_id, destinataire_id, article_id, statut, empreinte, emis_par)
+              VALUES (?,?,?,'distribution',?,?,?,'emis',?,?)",
+        [$numero, $serie, $seq, $dep ?: null, $site_id, (int)$article['id'], $grp['empreinte'], $uid]);
+    $bid = (int)db_last_id();
+    foreach ($grp['lignes'] as $l)
+        db_query("INSERT INTO bons_sortie_lignes (bon_id, commande_ligne_id, libelle, unite, quantite, detail) VALUES (?,?,?,?,?,?)",
+            [$bid, null, mb_substr($l['libelle'], 0, 255), mb_substr($l['unite'], 0, 40), $l['quantite'], null]);
+    return $bid;
+}
+
+/** Bons (id, numéro, dépôt, statut, photo) par identifiants. */
+function bs_dist_lister(array $ids): array {
+    if (!$ids) return [];
+    $bons = db_fetch_all(
+        "SELECT b.id, b.numero, b.depot_id, b.statut, b.photo, b.empreinte, s.nom AS depot_nom,
+                (SELECT SUM(bl.quantite) FROM bons_sortie_lignes bl WHERE bl.bon_id = b.id) AS quantite
+           FROM bons_sortie b LEFT JOIN sites s ON s.id = b.depot_id
+          WHERE b.id IN (" . implode(',', array_map('intval', $ids)) . ") ORDER BY b.id");
+    foreach ($bons as &$b) $b['depot_nom'] = $b['depot_nom'] ?? bs_nom_depot(null);
+    unset($b);
+    return $bons;
+}
+
+/**
+ * Impression avant validation (appelant : dans une transaction). Remplace
+ * les bons que cet utilisateur avait imprimés sans les utiliser. → bons émis.
+ */
+function bs_dist_emettre(array $article, int $site_id, int $qte, int $uid): array {
+    bs_dist_annuler_emis($uid, 'Remplacé par une nouvelle impression');
+    $ids = [];
+    foreach (bs_dist_groupes($article, $site_id, $qte) as $dep => $grp)
+        $ids[] = bs_dist_inserer($dep, $grp, $article, $site_id, $uid);
+    return bs_dist_lister($ids);
+}
+
+/**
+ * À la validation de la distribution, avant le débit du stock (dans sa
+ * transaction). $imprimes : bons imprimés et présentés avec le formulaire ;
+ * ils doivent correspondre exactement à ce qui va sortir, sinon exception
+ * (le papier signé porterait d'autres quantités). Sans impression, les bons
+ * sont émis maintenant. → bons à enregistrer.
+ */
+function bs_dist_preparer(array $article, int $site_id, int $qte, int $uid, array $imprimes): array {
+    $groupes = bs_dist_groupes($article, $site_id, $qte, true);
+    if ($imprimes) {
+        $bons = db_fetch_all("SELECT id, depot_id, empreinte, statut FROM bons_sortie
+                               WHERE origine='distribution' AND id IN (" . implode(',', array_map('intval', $imprimes)) . ") FOR UPDATE");
+        $attendu = []; foreach ($groupes as $dep => $grp) $attendu[] = $dep . ':' . $grp['empreinte'];
+        $recu = [];    foreach ($bons as $b) if ($b['statut'] === 'emis') $recu[] = (int)($b['depot_id'] ?? 0) . ':' . $b['empreinte'];
+        sort($attendu); sort($recu);
+        if (count($bons) !== count($imprimes) || $attendu !== $recu)
+            throw new Exception("Les bons de sortie imprimés ne correspondent plus à cette distribution (article, site, quantité "
+                . "ou stock des dépôts modifiés) : réimprimez-les.");
+        $ids = array_map('intval', array_column($bons, 'id'));
+    } else {
+        $ids = [];
+        foreach ($groupes as $dep => $grp) $ids[] = bs_dist_inserer($dep, $grp, $article, $site_id, $uid);
+    }
+    // Bons imprimés pour une autre saisie et jamais utilisés.
+    bs_dist_annuler_emis($uid, 'Non utilisé : distribution validée sans ce bon', $ids);
+    return bs_dist_lister($ids);
+}
+
+/** Enregistre les bons de la distribution validée (photo facultative). */
+function bs_dist_enregistrer(array $bons, array $photos, int $uid, ?string $remis_a, ?int $distribution_id): void {
+    foreach ($bons as $b)
+        db_query("UPDATE bons_sortie SET statut='signe', photo=?, signe_par=?, signe_at=NOW(), remis_a=?, distribution_id=?
+                   WHERE id=? AND statut='emis'",
+            [$photos[(int)$b['id']] ?? null, $uid, $remis_a !== null && $remis_a !== '' ? mb_substr($remis_a, 0, 150) : null,
+             $distribution_id, (int)$b['id']]);
 }
 
 /** Bon et lignes, pour le PDF. */
@@ -228,7 +363,7 @@ function bs_lire(int $bon_id): ?array {
            FROM bons_sortie b
            LEFT JOIN commandes c ON c.id = b.commande_id
            LEFT JOIN sites s  ON s.id  = b.depot_id
-           LEFT JOIN sites d  ON d.id  = c.site_id
+           LEFT JOIN sites d  ON d.id  = " . (bs_dist_actif() ? "COALESCE(c.site_id, b.destinataire_id)" : "c.site_id") . "
            LEFT JOIN users ue ON ue.id = b.emis_par
            LEFT JOIN users us ON us.id = b.signe_par
            LEFT JOIN users ul ON ul.id = c.livreur_id
@@ -238,9 +373,10 @@ function bs_lire(int $bon_id): ?array {
     $b['lignes'] = db_fetch_all("SELECT * FROM bons_sortie_lignes WHERE bon_id=? ORDER BY id", [$bon_id]);
     // Qui a préparé ce qui sort de ce dépôt.
     $ids = array_filter(array_map('intval', array_column($b['lignes'], 'commande_ligne_id')));
-    $b['preparateurs'] = $ids ? array_column(db_fetch_all(
+    $b['preparateurs'] = !$ids && ($b['origine'] ?? '') === 'distribution' ? array_filter([trim((string)$b['emis_par_nom'])])
+        : ($ids ? array_column(db_fetch_all(
         "SELECT DISTINCT CONCAT(u.prenom,' ',u.nom) AS nom FROM commande_lignes cl JOIN users u ON u.id = cl.prepare_par
-          WHERE cl.id IN (" . implode(',', $ids) . ") ORDER BY 1"), 'nom') : [];
+          WHERE cl.id IN (" . implode(',', $ids) . ") ORDER BY 1"), 'nom') : []);
     if (cflux_autorisation_active() && $b['commande_id']) {
         $a = db_fetch_one("SELECT c.enlevement_autorise_at, CONCAT(u.prenom,' ',u.nom) AS nom FROM commandes c
                             LEFT JOIN users u ON u.id = c.enlevement_autorise_par WHERE c.id=?", [(int)$b['commande_id']]);
@@ -257,6 +393,7 @@ function bs_pdf(array $b): void {
     require_once $autoload;
     $e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
     $inter = !empty($b['site_source_id']);
+    $dist  = ($b['origine'] ?? '') === 'distribution';
     $th = "background:#06033A;color:white;padding:8px 9px;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;border:1px solid #1a1060";
     $td = "padding:7px 9px;border:1px solid #d1d5db;vertical-align:middle";
     $rows = ''; $n = 0;
@@ -282,7 +419,8 @@ function bs_pdf(array $b): void {
     $remis_par = $b['preparateurs'] ? implode(', ', $b['preparateurs']) : '';
     $recu_par  = trim((string)($b['remis_a'] ?? '')) ?: trim((string)($b['livreur_nom'] ?? '')) ?: trim((string)($b['chauffeur'] ?? ''));
     $etat = match ($b['statut']) {
-        'signe'  => "<div style='background:#f0fdf4;border:1px solid #bbf7d0;padding:7px 13px;margin-bottom:14px;font-size:10.5px'><b style='color:#15803d'>Signé</b> — enlèvement enregistré le "
+        'signe'  => "<div style='background:#f0fdf4;border:1px solid #bbf7d0;padding:7px 13px;margin-bottom:14px;font-size:10.5px'><b style='color:#15803d'>"
+                    . ($dist ? ($b['photo'] ? 'Signé' : 'Sortie enregistrée') . "</b> — distribution validée le " : "Signé</b> — enlèvement enregistré le ")
                     . date('d/m/Y à H:i', strtotime($b['signe_at'])) . ' par ' . $e($b['signe_par_nom']) . ($recu_par !== '' ? ', marchandise remise à ' . $e($recu_par) : '') . ".</div>",
         'annule' => "<div style='background:#fef2f2;border:1px solid #fecaca;padding:7px 13px;margin-bottom:14px;font-size:10.5px'><b style='color:#b91c1c'>ANNULÉ</b> le "
                     . date('d/m/Y à H:i', strtotime($b['annule_at'])) . ($b['annule_motif'] ? ' — ' . $e($b['annule_motif']) : '') . ". Ce bon ne vaut pas sortie de stock.</div>",
@@ -297,7 +435,7 @@ function bs_pdf(array $b): void {
       <td style='padding:14px 18px;vertical-align:middle'>
         <div style='color:white;font-size:17px;font-weight:bold'>BON DE SORTIE</div>
         <div style='color:rgba(255,255,255,0.65);font-size:10px;margin-top:3px'>Express Multiservices CI &mdash; EMUCI &nbsp;|&nbsp; "
-          . ($inter ? 'Sortie diverse' : 'Commande interne') . ' ' . $e($b['numero_commande']) . "</div></td>
+          . ($dist ? "Distribution d'articles" : ($inter ? 'Sortie diverse' : 'Commande interne') . ' ' . $e($b['numero_commande'])) . "</div></td>
       <td align='right' style='padding:14px 18px;vertical-align:middle'><div style='color:#00AEEF;font-size:17px;font-weight:bold;letter-spacing:1px'>" . $e($b['numero']) . "</div></td>
     </tr></table>
     <div style='height:5px;background-color:#1B75BC;margin-bottom:16px'></div>
@@ -306,7 +444,7 @@ function bs_pdf(array $b): void {
       <tr>" . $info($inter ? 'Site fournisseur' : 'Dépôt (émetteur)', $e($b['depot_nom'])) . $info('Destination', $e($b['destinataire_nom'] ?? '-'))
             . $info("Date d'émission", date('d/m/Y H:i', strtotime($b['emis_at']))) . "</tr>
       <tr>" . $info('Préparé par', $e($remis_par ?: '-')) . $info('Enlevé par', $e($recu_par ?: '-'))
-            . $info('Lignes', (string)count($b['lignes'])) . "</tr>
+            . ($dist ? $info('Validé le', $b['signe_at'] ? date('d/m/Y H:i', strtotime($b['signe_at'])) : '-') : $info('Lignes', (string)count($b['lignes']))) . "</tr>
     </table>"
     . (!empty($b['autorise_nom']) ? "<div style='background:#f0fdf4;border:1px solid #bbf7d0;padding:7px 13px;margin-bottom:14px;font-size:10.5px'>
         <b style='color:#15803d'>Enlèvement autorisé</b> par " . $e($b['autorise_nom']) . " le " . date('d/m/Y à H:i', strtotime($b['autorise_at'])) . "</div>" : '') . "
@@ -319,10 +457,11 @@ function bs_pdf(array $b): void {
       <tbody>$rows</tbody>
     </table>
     <div style='font-size:9px;color:#666;margin-bottom:6px'>Le " . ($inter ? 'site fournisseur' : 'dépôt') . " remet la marchandise ci-dessus ; les deux parties la contrôlent et signent ce bon.
-      Le bon signé est photographié et joint à l'enlèvement dans l'ERP : sans lui, le stock ne sort pas.</div>
+      " . ($dist ? "Le bon signé peut être photographié et joint à la distribution dans l'ERP, avec le bon de livraison."
+                 : "Le bon signé est photographié et joint à l'enlèvement dans l'ERP : sans lui, le stock ne sort pas.") . "</div>
     <table width='100%' style='border-collapse:separate;border-spacing:10px 0;margin-top:22px'><tr>"
       . $case($inter ? 'Remis par (site fournisseur)' : 'Remis par (dépôt)', $champ('Nom', $remis_par) . $champ('Date et heure') . "<div style='font-size:9px;color:#888'>Signature :</div><div style='height:44px'></div>")
-      . $case('Reçu par (' . (!empty($b['livreur_id']) ? 'livreur' : 'chauffeur / transporteur') . ')', $champ('Nom', $recu_par) . $champ('Date et heure') . "<div style='font-size:9px;color:#888'>Signature :</div><div style='height:44px'></div>") . "
+      . $case('Reçu par (' . ($dist ? 'personne qui emporte' : (!empty($b['livreur_id']) ? 'livreur' : 'chauffeur / transporteur')) . ')', $champ('Nom', $recu_par) . $champ('Date et heure') . "<div style='font-size:9px;color:#888'>Signature :</div><div style='height:44px'></div>") . "
     </tr></table>
     </body></html>";
 
