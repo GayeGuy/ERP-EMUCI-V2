@@ -17,6 +17,7 @@ require_once __DIR__ . '/../includes/helpers.php';
 require_once __DIR__ . '/../includes/audit.php';
 require_once __DIR__ . '/../includes/notifications.php';
 require_once __DIR__ . '/../includes/commande_bl.php';
+require_once __DIR__ . '/../includes/bons_sortie.php';
 
 require_auth();
 $user     = current_user();
@@ -133,6 +134,12 @@ $lignes = db_fetch_all(
       WHERE $where
       ORDER BY COALESCE(c.recu_at, c.livraison_at) DESC, c.id DESC
       LIMIT 300", $p);
+// Bons de sortie signés à l'enlèvement (un par dépôt), avec leur photo.
+$bons_sortie = [];
+if ($lignes && bs_actif())
+    foreach (db_fetch_all("SELECT commande_id, id, numero, photo FROM bons_sortie WHERE statut='signe' AND commande_id IN ("
+                          . implode(',', array_map('intval', array_column($lignes, 'id'))) . ") ORDER BY numero") as $b)
+        $bons_sortie[(int)$b['commande_id']][] = $b;
 $sites = db_fetch_all("SELECT id, nom FROM sites WHERE actif=1 ORDER BY nom");
 $nb_disque = $pret ? (int)db_fetch_value("SELECT COUNT(*) FROM commandes c WHERE COALESCE(c.bl_reception, '') <> ''
                                           AND NOT EXISTS (SELECT 1 FROM commande_bl b WHERE b.commande_id = c.id)") : 0;
@@ -140,7 +147,7 @@ $etats = ['base' => ['Archivé', '#15803d', '#DCFCE7'], 'disque' => ['Sur le dis
           'perdu' => ['Fichier perdu', '#b91c1c', '#FEE2E2']];
 $qs = http_build_query(array_filter($f));
 
-$page_title  = 'Archives des bons de livraison';
+$page_title  = 'Archives des bons de livraison et de sortie';
 $active_page = 'commandes_bl';
 include __DIR__ . '/../templates/header.php';
 ?>
@@ -159,8 +166,8 @@ include __DIR__ . '/../templates/header.php';
 </style>
 
 <div class="bl-card">
-  <p class="bl-aide">Bons de livraison des commandes expédiées : le BL émis par le magasin (régénéré à partir de l'expédition) et le BL signé
-    joint par le site à la réception, archivé dans la base.</p>
+  <p class="bl-aide">Pièces des commandes expédiées : les bons de sortie signés à l'enlèvement (un par dépôt, avec leur photo), le BL émis
+    par le magasin (régénéré à partir de l'expédition) et le BL signé joint par le site à la réception, archivé dans la base.</p>
   <?php if (!$pret): ?>
     <div class="bl-alerte">L'archivage en base n'est pas encore installé (migration commande_bl_archive) : les BL signés sont lus sur le disque.</div>
   <?php elseif ($nb_disque): ?>
@@ -186,7 +193,7 @@ include __DIR__ . '/../templates/header.php';
   <div class="bl-sub" style="margin-bottom:8px"><?= number_format($total, 0, ',', ' ') ?> commande(s)<?= $total > 300 ? ' — 300 plus récentes affichées' : '' ?></div>
   <div class="table-wrap">
   <table class="bl-table">
-    <thead><tr><th>Commande</th><th>Site</th><th>Expédiée</th><th>Reçue</th><th>BL émis</th><th>BL signé</th></tr></thead>
+    <thead><tr><th>Commande</th><th>Site</th><th>Expédiée</th><th>Reçue</th><th>Bons de sortie</th><th>BL émis</th><th>BL signé</th></tr></thead>
     <tbody>
     <?php foreach ($lignes as $l):
         $etat = $l['statut'] === 'en_cours_livraison' && !$l['bl_en_base'] && empty($l['bl_reception']) ? null : blc_etat($l, (bool)$l['bl_en_base']); ?>
@@ -195,6 +202,10 @@ include __DIR__ . '/../templates/header.php';
         <td><?= h($l['site_nom'] ?? '—') ?></td>
         <td><?= $l['livraison_at'] ? h(fmt_datetime($l['livraison_at'])) : '—' ?><div class="bl-sub"><?= h(trim((string)$l['expediteur']) ?: '') ?></div></td>
         <td><?= $l['recu_at'] ? h(fmt_datetime($l['recu_at'])) : '<span class="bl-sub">en livraison</span>' ?><div class="bl-sub"><?= h(trim((string)$l['recepteur']) ?: '') ?></div></td>
+        <td><?php foreach ($bons_sortie[(int)$l['id']] ?? [] as $b): ?>
+          <div style="white-space:nowrap;margin:2px 0"><a target="_blank" rel="noopener" href="commandes.php?id=<?= (int)$l['id'] ?>&bs=<?= (int)$b['id'] ?>"><?= h($b['numero']) ?></a>
+          <?php if ($b['photo']): ?> · <a target="_blank" rel="noopener" href="<?= h(upload_url($b['photo'], 'bl')) ?>">photo signée</a><?php endif; ?></div>
+        <?php endforeach; ?><?= empty($bons_sortie[(int)$l['id']]) ? '<span class="bl-sub">—</span>' : '' ?></td>
         <td><a class="btn btn-secondary btn-sm" target="_blank" href="commandes.php?id=<?= (int)$l['id'] ?>&bl=1"><i class="ph ph-truck" aria-hidden="true"></i> BL</a></td>
         <td><?php if ($etat === null): ?><span class="bl-sub"><?= $l['recu_at'] ? 'aucun' : '—' ?></span>
           <?php else: [$t, $c, $bg] = $etats[$etat]; ?>
@@ -204,7 +215,7 @@ include __DIR__ . '/../templates/header.php';
           <?php endif; ?></td>
       </tr>
     <?php endforeach; ?>
-    <?php if (!$lignes): ?><tr><td colspan="6" style="text-align:center;color:#64748b;padding:24px">Aucune commande expédiée pour ces filtres.</td></tr><?php endif; ?>
+    <?php if (!$lignes): ?><tr><td colspan="7" style="text-align:center;color:#64748b;padding:24px">Aucune commande expédiée pour ces filtres.</td></tr><?php endif; ?>
     </tbody>
   </table>
   </div>

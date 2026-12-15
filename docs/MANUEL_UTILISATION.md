@@ -534,6 +534,20 @@ opérationnels. Les unités possibles sont UNITÉ, CARTON, BOBINE et BOÎTE.
 6. **Le livreur récupère la commande** (bouton « Récupérer ») : c'est là que
    le stock des dépôts (ou du site fournisseur) est **débité**. La commande
    passe **En livraison** et le site est prévenu.
+
+   **Bon de sortie.** « Récupérer » ouvre la fenêtre des bons de sortie :
+   un bon par dépôt de départ (entrepôt, magasin, site fournisseur d'une
+   sortie diverse ; « stock central » pour les équipements). Chaque bon est
+   imprimé (« Imprimer »), signé par celui qui remet et celui qui enlève,
+   puis **pris en photo** dans la même fenêtre. Sans la photo de chaque bon,
+   le stock ne sort pas. Le numéro (BS-<dépôt>-<année>-<n°>) est réservé à
+   l'ouverture de la fenêtre ; si la préparation change ensuite, le bon est
+   annulé et un nouveau est émis (l'ERP le signale). Une préparation
+   rouverte ou une commande annulée annule ses bons non signés.
+   Quand l'étape livreur est en attente, le gestionnaire de stock passe par
+   la même fenêtre avec « Expédier » (nom du chauffeur ou du transporteur).
+   Le bouton **BS** de la liste réimprime les bons et montre les photos
+   signées.
 7. **Le livreur livre au site** (bouton « Livrer ») : il fait signer le BL par
    le site et en joint la **photo**, obligatoire : « Prendre la photo du
    BL » ouvre directement l'appareil photo du téléphone ; « Choisir une
@@ -627,12 +641,12 @@ ligne, ce qui est parti en sortie diverse, chez qui, et où en est chaque
 commande liée (à accepter, acceptée, refusée, enlevée, reçue). Toutes les
 décisions sont dans le journal d'audit.
 
-### 6.8 Archives des BL
+### 6.8 Archives des BL et BS
 
-**Module Stock → Archives des BL** (magasin, superviseurs, administration).
-Les commandes expédiées avec leur BL émis et leur BL signé, conservés en
-base. Filtres par site, période, numéro et BL manquant ; export ZIP des BL
-signés.
+**Module Stock → Archives des BL et BS** (magasin, superviseurs,
+administration). Les commandes expédiées avec leurs bons de sortie signés
+(et leur photo), leur BL émis et leur BL signé, conservés en base. Filtres
+par site, période, numéro et BL manquant ; export ZIP des BL signés.
 
 ---
 

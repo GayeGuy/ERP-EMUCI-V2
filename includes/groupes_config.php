@@ -98,7 +98,7 @@ function _groupes_def(): array {
                 ['label'=>'Historique des entrées', 'icon'=>'ph-download-simple',
                  'url'=>'pages/historique_entrees.php','active_keys'=>['historique_entrees'],
                  'perm'=>['historique_entrees','can_read'], 'ou_fonction'=>FONCTION_MAGASIN],
-                ['label'=>'Archives des BL', 'icon'=>'ph-archive',
+                ['label'=>'Archives des BL et BS', 'icon'=>'ph-archive',
                  'url'=>'pages/commandes_bl.php','active_keys'=>['commandes_bl'],
                  'perm'=>['commandes','can_read'], 'ou_fonction'=>FONCTION_MAGASIN,
                  'roles_exclude'=>['coordinateur_site']],

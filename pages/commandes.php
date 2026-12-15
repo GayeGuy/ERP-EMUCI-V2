@@ -28,6 +28,8 @@ require_once __DIR__ . '/../includes/commande_bl.php';
 require_once __DIR__ . '/../includes/commande_inter_site.php';
 // Préparation par l'entrepôt, livraison par un livreur.
 require_once __DIR__ . '/../includes/commande_flux.php';
+// Bons de sortie : pièce du dépôt signée à l'enlèvement.
+require_once __DIR__ . '/../includes/bons_sortie.php';
 
 require_auth();
 
@@ -1573,10 +1575,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
             if ($maj->rowCount() !== 1) throw new Exception('Commande introuvable, ou déjà récupérée par le livreur.');
             cflux_prevenir_livreur_retire($_avant, 'sa préparation a été rouverte');
             db_query("UPDATE commande_lignes SET prepare_at=NULL, prepare_par=NULL WHERE commande_id=?", [$cmd_id]);
+            bs_annuler($cmd_id, 'Préparation rouverte');
             audit_log($user['id'], 'UPDATE', 'commandes', $cmd_id, 'Préparation rouverte');
             db_commit();
         } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
         json_response(true, 'Préparation rouverte : les lignes sont à préparer de nouveau.');
+    }
+
+    // ── Bons de sortie d'une commande : émis (numéros réservés, lignes
+    //    figées) si elle est prête à enlever, sinon ceux déjà émis.
+    //    Document du dépôt : le coordinateur ne le voit que s'il fournit.
+    if ($action === 'bons_sortie') {
+        $cmd_id = (int)($_POST['cmd_id'] ?? 0);
+        if (!bs_actif()) json_response(true, '', ['actif' => false]);
+        db_begin();
+        try {
+            $cmd = db_fetch_one("SELECT * FROM commandes WHERE id=? FOR UPDATE", [$cmd_id]);
+            if (!$cmd || !cmd_visible($cmd, $site_force) || ($is_coord && (int)($cmd['site_source_id'] ?? 0) !== $site_force))
+                throw new Exception('Commande introuvable.');
+            $bons = bs_emettre($cmd, (int)$user['id']);
+            db_commit();
+        } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        json_response(true, '', ['actif' => true, 'statut' => $cmd['statut'], 'bons' => array_map(fn($b) => [
+            'id' => (int)$b['id'], 'numero' => $b['numero'], 'depot' => $b['depot_nom'], 'statut' => $b['statut'],
+            'nb_lignes' => (int)$b['nb_lignes'], 'remis_a' => $b['remis_a'],
+            'signe_le' => $b['signe_at'] ? date('d/m/Y H:i', strtotime($b['signe_at'])) : null, 'signe_par' => $b['signe_par_nom'],
+            'photo' => $b['photo'] ? upload_url($b['photo'], 'bl') : null,
+        ], $bons)]);
     }
 
     // ── Étape livreur en attente : le gestionnaire de stock expédie la
@@ -1589,6 +1614,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         if (!$is_gestionnaire && !$est_admin) json_response(false, 'Accès refusé — Gestionnaire Stock requis.');
         $cmd_id = (int)($_POST['cmd_id'] ?? 0);
         $transporteur = mb_substr(trim(preg_replace('/\s+/u', ' ', (string)($_POST['transporteur'] ?? ''))), 0, 100);
+        // Photos des bons de sortie signés : reçues avant la transaction.
+        try { $bs_photos = bs_recevoir_photos($cmd_id); } catch (Exception $e) { json_response(false, $e->getMessage()); }
         db_begin();
         try {
             $cmd = db_fetch_one("SELECT * FROM commandes WHERE id=? FOR UPDATE", [$cmd_id]);
@@ -1603,9 +1630,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
                 db_query("UPDATE commandes SET livreur_id=NULL WHERE id=?", [$cmd_id]);
                 $cmd['livreur_id'] = null;
             }
+            $bons = bs_controler($cmd, (int)$user['id'], $bs_photos);
             $msg = cflux_enlever($cmd, $user, $transporteur);
+            bs_signer($bons, $bs_photos, (int)$user['id'], $transporteur);
             db_commit();
-        } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        } catch (Exception $e) { db_rollback(); bs_supprimer_photos($bs_photos); json_response(false, $e->getMessage()); }
+        bs_supprimer_photos(array_diff_key($bs_photos, array_flip(array_map('intval', array_column($bons, 'id')))));
         json_response(true, $msg);
     }
 
@@ -1614,20 +1644,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         if (!$flux_ok) json_response(false, 'Migration commandes_preparation_livreur non jouée sur cette base.');
         if (!$livreur_ok) json_response(false, "L'étape livreur est en attente : le gestionnaire de stock expédie la commande.");
         $cmd_id = (int)($_POST['cmd_id'] ?? 0);
+        try { $bs_photos = bs_recevoir_photos($cmd_id); } catch (Exception $e) { json_response(false, $e->getMessage()); }
         db_begin();
         try {
             $cmd = db_fetch_one("SELECT * FROM commandes WHERE id=? FOR UPDATE", [$cmd_id]);
             if (!$cmd || $cmd['statut'] !== 'prete_enlevement') throw new Exception('Commande introuvable ou pas prête à enlever.');
             if (!$est_admin && !($is_livreur && (int)$cmd['livreur_id'] === (int)$user['id']))
                 throw new Exception('Seul le livreur désigné récupère cette commande.');
+            $bons = bs_controler($cmd, (int)$user['id'], $bs_photos);
             $msg = cflux_enlever($cmd, $user);
+            bs_signer($bons, $bs_photos, (int)$user['id'], trim(($user['prenom'] ?? '') . ' ' . ($user['nom'] ?? '')));
             db_commit();
         } catch (CfluxEnlevementBloque $e) {
             // Le livreur ne peut rien y faire : le gestionnaire est prévenu.
             db_rollback();
+            bs_supprimer_photos($bs_photos);
             cflux_prevenir_blocage($cmd, $user, $e->getMessage());
             json_response(false, $e->getMessage() . ' Le gestionnaire de stock est prévenu : attendez son retour avant de repartir.');
-        } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
+        } catch (Exception $e) { db_rollback(); bs_supprimer_photos($bs_photos); json_response(false, $e->getMessage()); }
+        bs_supprimer_photos(array_diff_key($bs_photos, array_flip(array_map('intval', array_column($bons, 'id')))));
         json_response(true, $msg);
     }
 
@@ -1852,6 +1887,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
                         "Le gestionnaire de stock annule le réapprovisionnement : rien ne part, remettez en place ce qui était préparé. Motif : $motif",
                         $_uid, '/pages/commandes.php');
                 if ($flux_ok) cflux_prevenir_livreur_retire($cmd_re, 'le réapprovisionnement est annulé');
+                bs_annuler($cmd_id, 'Commande annulée');
                 audit_log($user['id'], 'UPDATE', 'commandes', $cmd_id, "Réapprovisionnement annulé — motif : $motif");
                 db_commit();
             } catch (Exception $e) { db_rollback(); json_response(false, $e->getMessage()); }
@@ -2184,6 +2220,18 @@ function bdc_conso_hebdo(int $sid, string $type, string $lib, int $aid, string $
          FROM commande_lignes cl JOIN commandes c ON c.id=cl.commande_id
          WHERE $cle AND c.site_id=? AND c.statut IN ('recu','livre') AND CAST(c.recu_at AS date) > CAST(? AS date) - 28 AND CAST(c.recu_at AS date) <= CAST(? AS date)",
         array_merge($p, [$sid, $date_ref, $date_ref])) ?? 0);
+}
+
+// ── Bon de sortie (PDF) : ?id=<commande>&bs=<bon>
+if (isset($_GET['bs'], $_GET['id'])) {
+    $cmd = db_fetch_one("SELECT * FROM commandes WHERE id=?", [(int)$_GET['id']]);
+    $bon = $cmd && bs_actif() ? bs_lire((int)$_GET['bs']) : null;
+    if (!$bon || (int)$bon['commande_id'] !== (int)$cmd['id'] || !cmd_visible($cmd, $site_force)
+        || ($is_coord && (int)($cmd['site_source_id'] ?? 0) !== $site_force)) {
+        http_response_code(404); echo 'Bon de sortie introuvable'; exit;
+    }
+    audit_log((int)$user['id'], 'EXPORT', 'commandes', (int)$cmd['id'], 'Bon de sortie ' . $bon['numero'] . ' imprimé');
+    bs_pdf($bon);
 }
 
 // ── Bon de livraison (à partir de l'expédition) ─────────────────
@@ -3225,7 +3273,7 @@ include __DIR__ . '/../templates/header.php';
 .liv-apercu-t strong{font-size:14px;color:var(--success-d)}
 [data-theme="dark"] .liv-apercu-t strong{color:#6EE7B7}
 .liv-sec{display:flex;gap:8px}
-.liv-sec .btn{flex:1;min-height:44px}
+.liv-sec .btn{flex:1;min-width:0;min-height:44px;padding-left:8px;padding-right:8px}
 .liv-vide{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;padding:34px 18px;margin-bottom:26px;background:var(--white);border:1.5px dashed var(--border);border-radius:var(--radius)}
 .liv-vide i{font-size:30px;color:var(--primary-d)}
 .liv-vide strong{font-size:15px;color:var(--text)}
@@ -3400,6 +3448,7 @@ $filtre_a_expedier = $flux_ok && !$livreur_ok && !$is_coord && !$kpi_magasinier;
       <div class="liv-sec">
         <button type="button" class="btn btn-secondary" onclick="voirDetail(<?= (int)$c['id'] ?>,'<?= $num ?>')"><i class="ph ph-eye" aria-hidden="true"></i> Détail</button>
         <a class="btn btn-secondary" href="?id=<?= (int)$c['id'] ?>&amp;bl=1" target="_blank" rel="noopener" aria-label="Bon de livraison (PDF)"><i class="ph ph-file-text" aria-hidden="true"></i> BL</a>
+        <?php if (bs_actif()): ?><button type="button" class="btn btn-secondary" onclick="voirBonsSortie(<?= (int)$c['id'] ?>,'<?= $num ?>')" aria-label="Bons de sortie"><i class="ph ph-sign-out" aria-hidden="true"></i> BS</button><?php endif; ?>
       </div>
     </li>
     <?php endforeach; ?>
@@ -3656,6 +3705,10 @@ $filtre_a_expedier = $flux_ok && !$livreur_ok && !$is_coord && !$kpi_magasinier;
             <a href="?id=<?= $cmd['id'] ?>&export=1&format=pdf" target="_blank" class="btn btn-secondary btn-sm" title="Imprimer PDF" aria-label="Imprimer le bon de commande en PDF"><i class="ph ph-printer" aria-hidden="true"></i></a>
             <?php if (!$is_coord && in_array($cmd['statut'], ['prete_enlevement', 'en_cours_livraison', 'livree_site', 'recu', 'livre'], true)): ?>
             <a href="?id=<?= $cmd['id'] ?>&bl=1" target="_blank" class="btn btn-secondary btn-sm" style="white-space:nowrap" title="Imprimer le bon de livraison" aria-label="Imprimer le bon de livraison en PDF"><i class="ph ph-truck" aria-hidden="true"></i> BL</a>
+            <?php endif; ?>
+            <?php if (bs_actif() && in_array($cmd['statut'], ['prete_enlevement', 'en_cours_livraison', 'livree_site', 'recu', 'livre'], true)
+                      && (!$is_coord || (int)($cmd['site_source_id'] ?? 0) === $site_force)): ?>
+            <button type="button" class="btn btn-secondary btn-sm" style="white-space:nowrap" title="Bons de sortie" aria-label="Bons de sortie (imprimer, voir les bons signés)" onclick="voirBonsSortie(<?= $cmd['id'] ?>,<?= js_str($cmd['numero_commande']) ?>)"><i class="ph ph-sign-out" aria-hidden="true"></i> BS</button>
             <?php endif; ?>
             <?php if(($_cmd_bob || ($_inter && $is_gestionnaire && !$bob_a_choisir)) && $cmd['statut']==='en_attente_livraison' && (int)$cmd['nb_lignes_bobine'] > 0 && cmdbob_actif()): ?>
               <button class="btn btn-sm" style="background:#E0F2FE;color:#075985;border:1.5px solid #7DD3FC;white-space:nowrap" onclick="ouvrirBobines(<?= $cmd['id'] ?>,<?= js_str($cmd['numero_commande']) ?>,<?= ($bob_a_choisir && $_cmd_bob) ? 'false' : 'true' ?>)"><i class="ph ph-film-strip" aria-hidden="true"></i> <?= $bob_a_choisir ? 'Choisir les bobines' : 'Bobines choisies' ?></button>
@@ -4143,6 +4196,42 @@ $filtre_a_expedier = $flux_ok && !$livreur_ok && !$is_coord && !$kpi_magasinier;
   </div>
 </div>
 <?php endif; ?>
+
+<!-- ═══ MODAL BONS DE SORTIE (enlèvement) ═══
+     Un bon par dépôt : imprimé, signé par le dépôt et par qui enlève, puis
+     photographié. Sans la photo de chaque bon, le stock ne sort pas. -->
+<style>
+.bs-liste{list-style:none;margin:0 0 10px;padding:0;display:grid;gap:10px}
+.bs-bon{border:1.5px solid var(--border);border-radius:12px;padding:12px 14px;display:grid;gap:8px}
+.bs-bon.ok{border-color:#86EFAC;background:#F0FDF4}
+.bs-tete{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 10px}
+.bs-num{font-weight:800;color:var(--navy);font-variant-numeric:tabular-nums}
+.bs-sub{font-size:12.5px;color:#64748b}
+.bs-actions{display:flex;flex-wrap:wrap;gap:6px}
+.bs-actions .btn{min-height:40px}
+.bs-apercu{display:flex;align-items:center;gap:10px;font-size:13px;color:#15803d;font-weight:700}
+.bs-apercu img{width:52px;height:52px;object-fit:cover;border-radius:8px}
+.bs-apercu i{font-size:30px;color:#b91c1c}
+.bs-transp[hidden]{display:none}
+.bs-transp{display:grid;gap:4px;font-size:13px;font-weight:700;color:var(--navy);margin-bottom:10px}
+.bs-transp input{padding:9px 11px;border:1.5px solid var(--border);border-radius:8px;font:inherit;font-weight:400}
+</style>
+<div id="modalSortie" style="display:none;position:fixed;inset:0;background:rgba(6,3,58,.55);z-index:1000;align-items:flex-start;justify-content:center;padding:16px;overflow-y:auto;overscroll-behavior:contain">
+  <div style="background:white;border-radius:18px;padding:22px;width:520px;max-width:100%;margin:auto 0;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+    <h3 style="font-family:'Plus Jakarta Sans',sans-serif;font-size:16px;font-weight:800;color:var(--navy);margin-bottom:6px" id="titleSortie">Bons de sortie</h3>
+    <div style="font-size:13px;color:#64748b;margin-bottom:12px" id="sortieIntro"></div>
+    <label class="bs-transp" id="sortieTransp" hidden><span id="sortieTranspLbl">Chauffeur ou transporteur</span>
+      <input type="text" id="sortieTransporteur" maxlength="100" autocomplete="off" oninput="bsMaj()"></label>
+    <ol class="bs-liste" id="sortieListe"></ol>
+    <input type="file" id="bsCam" accept="image/*" capture="environment" hidden onchange="bsChoisir(this)">
+    <input type="file" id="bsFichier" accept="image/jpeg,image/png,image/webp,application/pdf" hidden onchange="bsChoisir(this)">
+    <div id="alertSortie" role="status" aria-live="polite" style="margin-top:4px"></div>
+    <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap">
+      <button class="btn btn-secondary" onclick="fermer('Sortie')">Fermer</button>
+      <button class="btn liv-confirmer" id="btnConfirmerSortie" onclick="confirmerSortie(this)" disabled hidden style="background:#047857;color:#fff"><i class="ph ph-check-circle" aria-hidden="true"></i> <span id="btnConfirmerSortieLbl">Confirmer l'enlèvement</span></button>
+    </div>
+  </div>
+</div>
 
 <!-- ═══ MODAL LIVRAISON GESTIONNAIRE ═══ -->
 <?php if($is_gestionnaire): ?>
@@ -4673,7 +4762,7 @@ async function redemanderAutorisation(id, num, btn){
   else { toast(d.message,'danger'); if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); } }
 }
 // Étape livreur en attente : le gestionnaire expédie (dépôts débités).
-async function expedierCommande(id, num, fournisseur, btn){
+async function expedierSansBs(id, num, fournisseur, btn){
   let transporteur = '';
   if (fournisseur) {
     transporteur = (prompt(`Expédier ${num} depuis ${fournisseur} ?\n\nChauffeur envoyé chez le site fournisseur (obligatoire) :`) || '').trim();
@@ -4688,12 +4777,91 @@ async function expedierCommande(id, num, fournisseur, btn){
   if (d.success) { toast(d.message,'success'); setTimeout(()=>location.reload(),800); }
   else { toast(d.message,'danger'); if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); } }
 }
-async function recupererCommande(id, num, btn){
+async function recupererSansBs(id, num, btn){
   if (!confirm(`Confirmer que vous avez récupéré la commande ${num} ? Le stock des dépôts sera débité.`)) return;
   if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }   // aria-busy : pas d'actualisation pendant l'envoi
   const d = await ap({action:'recuperer', cmd_id:id}).catch(() => ({success:false, message:'Envoi impossible : vérifiez la connexion, puis réessayez.'}));
   if (d.success) { toast(d.message,'success'); setTimeout(()=>location.reload(),800); }
   else { if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); } toast(d.message,'danger'); }
+}
+// ── Bons de sortie : l'enlèvement (« Récupérer » du livreur, « Expédier »
+//    du gestionnaire) passe par cette fenêtre. Chaque bon est imprimé, signé
+//    au dépôt, puis photographié ; le serveur refuse l'enlèvement sans la
+//    photo de chaque bon. Base sans la migration : ancien enchaînement.
+let bsCtx = null, bsCible = null;
+function expedierCommande(id, num, fournisseur, btn){ ouvrirBonsSortie(id, num, 'expedier', fournisseur || '', btn); }
+function recupererCommande(id, num, btn){ ouvrirBonsSortie(id, num, 'recuperer', '', btn); }
+function voirBonsSortie(id, num){ ouvrirBonsSortie(id, num, 'voir', ''); }
+async function ouvrirBonsSortie(id, num, mode, fournisseur, btn){
+  const r = await ap({action:'bons_sortie', cmd_id:id}).catch(() => ({success:false, message:'Envoi impossible : vérifiez la connexion, puis réessayez.'}));
+  if (!r.success) { toast(r.message, 'danger'); return; }
+  if (!r.data.actif) {
+    if (mode === 'expedier') return expedierSansBs(id, num, fournisseur, btn);
+    if (mode === 'recuperer') return recupererSansBs(id, num, btn);
+    toast("Les bons de sortie ne sont pas encore installés sur cette base.", 'warning'); return;
+  }
+  const enlever = mode !== 'voir' && r.data.statut === 'prete_enlevement';
+  bsCtx = {id, num, mode: enlever ? mode : 'voir', fournisseur, bons: r.data.bons, photos: {}};
+  document.getElementById('titleSortie').textContent = (enlever ? (mode === 'expedier' ? 'Expédier — ' : 'Récupérer — ') : 'Bons de sortie — ') + num;
+  document.getElementById('sortieIntro').textContent = enlever
+    ? `Imprimez ${r.data.bons.length > 1 ? 'chaque bon de sortie' : 'le bon de sortie'}, faites-le signer au ${fournisseur ? 'site fournisseur' : 'dépôt'} par celui qui remet et celui qui enlève, puis prenez-le en photo. Sans ${r.data.bons.length > 1 ? 'toutes les photos' : 'la photo'}, le stock ne sort pas.`
+    : (r.data.bons.length ? 'Un bon par dépôt de sortie.' : "Aucun bon de sortie : la commande n'est pas encore prête à enlever.");
+  const tr = document.getElementById('sortieTransp');
+  tr.hidden = !(enlever && mode === 'expedier');
+  document.getElementById('sortieTranspLbl').textContent = fournisseur ? `Chauffeur envoyé chez ${fournisseur} (obligatoire)` : 'Chauffeur ou transporteur (facultatif)';
+  document.getElementById('sortieTransporteur').value = '';
+  document.getElementById('btnConfirmerSortie').hidden = !enlever;
+  document.getElementById('btnConfirmerSortieLbl').textContent = mode === 'expedier' ? 'Expédier' : "Confirmer l'enlèvement";
+  document.getElementById('alertSortie').innerHTML = '';
+  bsRendre();
+  document.getElementById('modalSortie').style.display = 'flex';
+}
+function bsRendre(){
+  const base = window.location.pathname + '?id=' + bsCtx.id + '&bs=';
+  document.getElementById('sortieListe').innerHTML = bsCtx.bons.map(b => {
+    const f = bsCtx.photos[b.id];
+    const signe = b.statut === 'signe';
+    let corps = '';
+    if (signe) corps = `<div class="bs-sub">Signé le ${escB(b.signe_le)}${b.signe_par ? ' — enlèvement par ' + escB(b.signe_par) : ''}${b.remis_a && b.remis_a !== b.signe_par ? ', remis à ' + escB(b.remis_a) : ''}</div>`
+      + (b.photo ? `<div class="bs-actions"><a class="btn btn-secondary btn-sm" href="${escB(b.photo)}" target="_blank" rel="noopener"><i class="ph ph-image" aria-hidden="true"></i> Photo du bon signé</a></div>` : '');
+    else if (bsCtx.mode !== 'voir') corps = (f ? `<div class="bs-apercu">${f.type.startsWith('image/') ? `<img src="${f._url}" alt="Photo du bon ${escB(b.numero)} signé">` : '<i class="ph ph-file-pdf" aria-hidden="true"></i>'} Bon signé joint</div>` : '')
+      + `<div class="bs-actions"><button type="button" class="btn ${f ? 'btn-secondary' : 'btn-primary'} btn-sm" onclick="bsPrendre(${b.id},'bsCam')"><i class="ph ph-camera" aria-hidden="true"></i> ${f ? 'Reprendre la photo' : 'Photo du bon signé'}</button>`
+      + `<button type="button" class="btn btn-secondary btn-sm" onclick="bsPrendre(${b.id},'bsFichier')"><i class="ph ph-image" aria-hidden="true"></i> Image ou PDF</button></div>`;
+    return `<li class="bs-bon${signe || f ? ' ok' : ''}"><div class="bs-tete"><span class="bs-num">${escB(b.numero)}</span>`
+      + `<a class="btn btn-secondary btn-sm" href="${base}${b.id}" target="_blank" rel="noopener"><i class="ph ph-printer" aria-hidden="true"></i> Imprimer</a></div>`
+      + `<div class="bs-sub">${escB(b.depot)} · ${b.nb_lignes} ligne${b.nb_lignes > 1 ? 's' : ''}${signe ? '' : (b.statut === 'emis' ? ' · à signer' : '')}</div>${corps}</li>`;
+  }).join('');
+  bsMaj();
+}
+function bsPrendre(id, input){ bsCible = id; document.getElementById(input).click(); }
+async function bsChoisir(inp){
+  const f0 = inp.files[0]; inp.value = '';
+  if (!f0 || bsCible === null) return;
+  const f = f0.type.startsWith('image/') ? await livReduire(f0) : f0;
+  const avant = bsCtx.photos[bsCible];
+  if (avant && avant._url) URL.revokeObjectURL(avant._url);
+  if (f.type.startsWith('image/')) f._url = URL.createObjectURL(f);
+  bsCtx.photos[bsCible] = f;
+  document.getElementById('alertSortie').innerHTML = '';
+  bsRendre();
+}
+function bsMaj(){
+  if (!bsCtx || bsCtx.mode === 'voir') return;
+  const manque = bsCtx.bons.some(b => b.statut === 'emis' && !bsCtx.photos[b.id]);
+  const transp = bsCtx.mode === 'expedier' && bsCtx.fournisseur && !document.getElementById('sortieTransporteur').value.trim();
+  document.getElementById('btnConfirmerSortie').disabled = manque || transp;
+}
+async function confirmerSortie(btn){
+  const al = document.getElementById('alertSortie');
+  const fd = new FormData();
+  fd.append('action', bsCtx.mode); fd.append('cmd_id', bsCtx.id);
+  if (bsCtx.mode === 'expedier') fd.append('transporteur', document.getElementById('sortieTransporteur').value.trim());
+  for (const [id, f] of Object.entries(bsCtx.photos)) fd.append('photo_bs_' + id, f, f.name || ('bon_sortie_' + id + '.jpg'));
+  btn.disabled = true; btn.setAttribute('aria-busy', 'true');
+  const d = await fetch(window.location.href, {method:'POST', headers:{'X-Requested-With':'XMLHttpRequest'}, body:fd}).then(r=>r.json()).catch(()=>({success:false,message:'Envoi impossible : vérifiez la connexion, puis réessayez.'}));
+  btn.removeAttribute('aria-busy');
+  if (!d.success) { btn.disabled = false; al.innerHTML = `<div class="alert alert-danger">${escB(d.message)}</div>`; return; }
+  toast(d.message, 'success'); fermer('Sortie'); setTimeout(() => location.reload(), 800);
 }
 let livrerCmdId = null, livFichier = null, livApercuUrl = null;
 function ouvrirLivrer(id, num){
