@@ -4805,7 +4805,10 @@ async function ouvrirBonsSortie(id, num, mode, fournisseur, btn){
   document.getElementById('titleSortie').textContent = (enlever ? (mode === 'expedier' ? 'Expédier — ' : 'Récupérer — ') : 'Bons de sortie — ') + num;
   document.getElementById('sortieIntro').textContent = enlever
     ? `Imprimez ${r.data.bons.length > 1 ? 'chaque bon de sortie' : 'le bon de sortie'}, faites-le signer au ${fournisseur ? 'site fournisseur' : 'dépôt'} par celui qui remet et celui qui enlève, puis prenez-le en photo. Sans ${r.data.bons.length > 1 ? 'toutes les photos' : 'la photo'}, le stock ne sort pas.`
-    : (r.data.bons.length ? 'Un bon par dépôt de sortie.' : "Aucun bon de sortie : la commande n'est pas encore prête à enlever.");
+    : (r.data.bons.length ? 'Un bon par dépôt de sortie.'
+      : ['en_cours_livraison', 'livree_site', 'recu', 'livre'].includes(r.data.statut)
+        ? 'Aucun bon de sortie : la commande a quitté le dépôt avant la mise en service des bons de sortie.'
+        : "Aucun bon de sortie : la commande n'est pas encore prête à enlever.");
   const tr = document.getElementById('sortieTransp');
   tr.hidden = !(enlever && mode === 'expedier');
   document.getElementById('sortieTranspLbl').textContent = fournisseur ? `Chauffeur envoyé chez ${fournisseur} (obligatoire)` : 'Chauffeur ou transporteur (facultatif)';
