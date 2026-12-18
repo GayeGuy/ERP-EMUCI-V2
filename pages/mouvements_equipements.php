@@ -70,11 +70,21 @@ function _bon_transfert_pdf(array $m, array $items): void {
     $ref_id = $groupe ? min(array_map('intval', array_column($items, 'id'))) : (int)$m['id'];
     $num   = ($groupe ? 'BTG-' : 'BT-') . date('Ymd', strtotime($m['created_at'])) . '-' . str_pad((string)$ref_id, 5, '0', STR_PAD_LEFT);
     $date  = date('d/m/Y à H:i', strtotime($m['created_at']));
-    $types = ['entree' => 'Entrée', 'sortie' => 'Sortie', 'transfert' => 'Transfert', 'reforme' => 'Réforme', 'maintenance' => 'Maintenance'];
+    $types = ['entree' => 'Entrée', 'sortie' => 'Sortie', 'transfert' => 'Transfert', 'reforme' => 'Réforme',
+              'maintenance' => 'Envoi en maintenance', 'retour_maintenance' => 'Retour de maintenance',
+              'hs' => 'Hors service', 'utilisation' => 'Mise en utilisation', 'epuise' => 'Épuisé'];
     $type  = $types[$m['type']] ?? ucfirst((string)$m['type']);
     $etats = ['neuf' => 'Neuf', 'bon' => 'Bon', 'usage' => 'Usagé', 'endommage' => 'Endommagé', 'hs' => 'Hors service'];
-    $source = $m['site_source'] ?: ($m['type'] === 'entree' ? 'Stock central' : '-');
-    $dest   = $m['site_dest'] ?: ($m['type'] === 'sortie' || $m['type'] === 'reforme' ? 'Sortie du parc' : 'Stock central');
+    // Maintenance chez un prestataire : il est la destination de l'envoi et
+    // la provenance du retour (maintenances_equipements).
+    $presta = '';
+    if (in_array($m['type'], ['maintenance', 'retour_maintenance', 'hs'], true)
+        && db_fetch_value("SELECT to_regclass('public.maintenances_equipements') IS NOT NULL"))
+        $presta = (string)(db_fetch_value("SELECT prestataire FROM maintenances_equipements
+                                           WHERE mouvement_envoi_id=? OR mouvement_retour_id=? LIMIT 1", [(int)$m['id'], (int)$m['id']]) ?? '');
+    $source = $m['site_source'] ?: ($m['type'] !== 'maintenance' && $presta !== '' ? "Prestataire : $presta" : ($m['type'] === 'entree' ? 'Stock central' : '-'));
+    $dest   = $m['site_dest'] ?: ($m['type'] === 'maintenance' && $presta !== '' ? "Prestataire : $presta"
+            : ($m['type'] === 'sortie' || $m['type'] === 'reforme' ? 'Sortie du parc' : 'Stock central'));
 
     $th = "background:#06033A;color:white;padding:8px 9px;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;border:1px solid #1a1060";
     $td = "padding:8px 9px;border:1px solid #d1d5db;vertical-align:middle";
@@ -163,6 +173,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         if (!$notes) json_response(false, 'Motif du retour obligatoire.');
         $equip    = db_fetch_one("SELECT * FROM equipements WHERE id=? AND actif=1", [$equip_id]);
         if (!$equip) json_response(false, 'Équipement introuvable.');
+        if (($equip['statut_stock'] ?? '') === 'en_maintenance')
+            json_response(false, "Cet équipement est en maintenance : enregistrez son retour depuis Équipements.");
 
         db_begin();
         try {
@@ -246,6 +258,8 @@ include __DIR__ . '/../templates/header.php';
 .mouv-type.transfert {background:#d6eaf8;color:#1a5276}
 .mouv-type.reforme   {background:#fdedec;color:#922b21}
 .mouv-type.maintenance{background:#faf5ff;color:#6b21a8}
+.mouv-type.retour_maintenance{background:#ede9fe;color:#5b21b6}
+.mouv-type.hs{background:#fee2e2;color:#991b1b}
 .mouv-row{display:flex;align-items:flex-start;gap:12px;padding:12px 0;border-bottom:1px solid var(--border)}
 .mouv-row:last-child{border-bottom:none}
 .mouv-info{flex:1}
@@ -280,7 +294,8 @@ include __DIR__ . '/../templates/header.php';
       <option value="sortie"    <?= $f_type==='sortie'?'selected':'' ?>>Sortie</option>
       <option value="transfert" <?= $f_type==='transfert'?'selected':'' ?>>Transfert</option>
       <option value="reforme"   <?= $f_type==='reforme'?'selected':'' ?>>Réforme</option>
-      <option value="maintenance" <?= $f_type==='maintenance'?'selected':'' ?>>Maintenance</option>
+      <option value="maintenance" <?= $f_type==='maintenance'?'selected':'' ?>>Envoi en maintenance</option>
+      <option value="retour_maintenance" <?= $f_type==='retour_maintenance'?'selected':'' ?>>Retour de maintenance</option>
     </select>
     <?php if($f_site||$f_type): ?>
     <a href="mouvements_equipements.php" style="padding:9px 14px;border:1.5px solid var(--border);border-radius:9px;font-size:13px;background:white;text-decoration:none;color:var(--text)"><i class="ph ph-x" aria-hidden="true"></i> Reset</a>
@@ -301,7 +316,7 @@ include __DIR__ . '/../templates/header.php';
     <div style="text-align:center;padding:40px;color:var(--muted)">Aucun mouvement enregistré.</div>
     <?php else: foreach($mouvements as $m): ?>
     <div class="mouv-row">
-      <span class="mouv-type <?= h($m['type']) ?>"><?= h($m['type']) ?></span>
+      <span class="mouv-type <?= h($m['type']) ?>"><?= h(['retour_maintenance' => 'retour maint.', 'maintenance' => 'maintenance', 'utilisation' => 'utilisation'][$m['type']] ?? $m['type']) ?></span>
       <div class="mouv-info">
         <div class="mouv-equip"><?= h($m['numero_serie_interne']) ?> <span style="font-family:'DM Sans';font-size:12px;font-weight:400;color:var(--muted)">· <?= h($m['type_equip']) ?></span></div>
         <div class="mouv-detail">

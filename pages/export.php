@@ -32,7 +32,7 @@ $exports = [
     ['type'=>'mouvements',    'perm'=>['affectations','can_export'],  'icon'=>'ph-arrows-left-right','label'=>'Affectations / Mouvements', 'desc'=>'Historique des transferts, entrées, sorties.'],
     ['type'=>'consommables',  'perm'=>['consommables','can_export'],  'icon'=>'ph-cube',          'label'=>'Consommables',       'desc'=>'Stock global, seuils d\'alerte, sites.'],
     ['type'=>'livraisons',    'perm'=>['consommables','can_export'],  'icon'=>'ph-truck',         'label'=>'Livraisons',         'desc'=>'Historique des livraisons de consommables.'],
-    ['type'=>'interventions', 'perm'=>['interventions','can_export'], 'icon'=>'ph-wrench',        'label'=>'Interventions',      'desc'=>'Interventions de maintenance par site.'],
+    ['type'=>'interventions', 'perm'=>['interventions','can_export'], 'icon'=>'ph-wrench',        'label'=>'Interventions (historique)', 'desc'=>'Interventions saisies dans l\'ERP avant le passage à GLPI.'],
     ['type'=>'audit',         'perm'=>['audit','can_export'],         'icon'=>'ph-shield-check',  'label'=>'Journal d\'audit',   'desc'=>'Actions utilisateurs (5000 dernières lignes).'],
     ['type'=>'couts_sites',   'perm'=>['rapports','can_export'],      'icon'=>'ph-coins',         'label'=>'Coûts par site',     'desc'=>'Coût total consommables par site, année en cours.',
      'extra'=>'&annee='.date('Y')],

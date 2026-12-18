@@ -31,9 +31,8 @@ $rji_endo = db_colonne_existe('rapports_journaliers_info', 'nb_equip_endommage')
 // somme redonne le total (un équipement dans une seule case, la première qui
 // s'applique) :
 //   hors service   état « Hors service » ;
-//   en maintenance une intervention planifiée ou en cours (statut_apres
-//                  en_attente ou partiel) : la fiche équipement n'a pas
-//                  d'état « en maintenance » ;
+//   en maintenance parti en réparation (statut « En maintenance », ticket
+//                  GLPI : Équipements → Envoyer en maintenance) ;
 //   endommagé      état « Endommagé » ;
 //   opérationnel   le reste : Neuf, Bon état, Usagé.
 function rji_repartition(string $where = '', array $params = []): array {
@@ -46,10 +45,7 @@ function rji_repartition(string $where = '', array $params = []): array {
          FROM (
            SELECT CASE
                     WHEN e.etat='hs' THEN 'hs'
-                    WHEN e.etat='maintenance' OR EXISTS (
-                         SELECT 1 FROM interventions_maintenance im
-                         WHERE im.equipement_id=e.id AND im.statut_apres IN ('en_attente','partiel')
-                    ) THEN 'mnt'
+                    WHEN e.statut_stock='en_maintenance' THEN 'mnt'
                     WHEN e.etat IN ('endommage','mauvais') THEN 'endo'
                     ELSE 'ok'
                   END AS c
@@ -329,7 +325,7 @@ include __DIR__ . '/../templates/header.php';
         <span style="color:#6d28d9">En maintenance : <strong id="sMaint">—</strong></span>
         <span style="color:#e74c3c">Hors service : <strong id="sHs">—</strong></span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:6px">Opérationnels : neuf, bon état ou usagé. En maintenance : intervention planifiée ou en cours.</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:6px">Opérationnels : neuf, bon état ou usagé. En maintenance : parti en réparation (ticket GLPI).</div>
     </div>
 
     <!-- Interventions du jour -->

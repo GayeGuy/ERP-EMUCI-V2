@@ -522,9 +522,9 @@ for ($i = 5; $i >= 0; $i--) {
 // dans « disponible » : elle reste visible au lieu de gonfler le taux.
 $eq = db_fetch_one(
     "SELECT COUNT(*)                                                    AS total,
-            COUNT(*) FILTER (WHERE etat IN ('ok','neuf','bon','usage')) AS ok,
+            COUNT(*) FILTER (WHERE etat IN ('ok','neuf','bon','usage') AND COALESCE(statut_stock,'') <> 'en_maintenance') AS ok,
             COUNT(*) FILTER (WHERE etat IN ('hs','reforme','endommage')) AS hs,
-            COUNT(*) FILTER (WHERE etat = 'maintenance')                AS maint,
+            COUNT(*) FILTER (WHERE statut_stock = 'en_maintenance' AND etat NOT IN ('hs','reforme','endommage')) AS maint,
             COUNT(*) FILTER (WHERE statut_stock = 'affecte')            AS affectes
        FROM equipements WHERE actif = 1 $sf") ?: [];
 $eq_total = (int)($eq['total'] ?? 0);
@@ -533,16 +533,12 @@ $eq_hs    = (int)($eq['hs'] ?? 0);
 $eq_maint = (int)($eq['maint'] ?? 0);
 $eq_autre = max(0, $eq_total - $eq_ok - $eq_hs - $eq_maint);
 $dispo    = $eq_total > 0 ? $eq_ok / $eq_total * 100 : 0;
-// Interventions non résolues : seulement sur des équipements encore actifs
-// (ou sans équipement précis). Le nombre d'équipements concernés et la date
-// de la plus ancienne expliquent un total supérieur au parc.
-$interv = db_fetch_one(
-    "SELECT COUNT(*) AS n, COUNT(DISTINCT i.equipement_id) AS equip, MIN(i.date_intervention) AS plus_ancienne
-       FROM interventions_maintenance i
-       LEFT JOIN equipements e ON e.id = i.equipement_id
-      WHERE i.statut_apres <> 'resolu' AND (i.equipement_id IS NULL OR e.actif = 1) "
-    . pref_clause_in('i.site_id', $sites_sel)) ?: [];
-$interv_ouvertes = (int)($interv['n'] ?? 0);
+// Pannes et interventions : GLPI. Ici, les équipements partis en réparation
+// (envoi en maintenance avec ticket GLPI) et le plus ancien envoi en cours.
+$maint_plus_ancien = db_fetch_value("SELECT to_regclass('public.maintenances_equipements') IS NOT NULL")
+    ? db_fetch_value("SELECT MIN(mx.envoye_at) FROM maintenances_equipements mx JOIN equipements e ON e.id = mx.equipement_id
+                      WHERE mx.statut = 'en_cours' AND e.actif = 1 $sf")
+    : null;
 
 // ── SITES — production comparee et classement
 // Un site sans production sur A mais actif sur B reste affiche : c'est
@@ -1342,8 +1338,8 @@ if ($pmma_bas > 0)
     $todo[] = ['orange', 'ph-warning', $pmma_bas, 'stock(s) de PMMA sous le seuil', kpi_cible('pmma.php', 'pmma', 'kp-pmma')];
 if ($eq_hs > 0)
     $todo[] = ['orange', 'ph-desktop', $eq_hs, 'équipement(s) hors service', kpi_cible('equipements.php?categorie=informatique', 'equipements', 'kp-eq')];
-if ($interv_ouvertes > 0)
-    $todo[] = ['orange', 'ph-wrench', $interv_ouvertes, 'intervention(s) non résolue(s)', kpi_cible('interventions.php', 'interventions', 'kp-eq')];
+if ($eq_maint > 0)
+    $todo[] = ['orange', 'ph-wrench', $eq_maint, 'équipement(s) en maintenance', kpi_cible('equipements.php?categorie=informatique&statut_stock=en_maintenance', 'equipements', 'kp-eq')];
 ?>
 <nav class="kpi-todo" aria-label="Points d'attention">
   <span class="kpi-todo-t"><i class="ph ph-eye" aria-hidden="true"></i> Points d'attention</span>
@@ -1610,12 +1606,11 @@ if ($interv_ouvertes > 0)
         <div class="kc-n"><?= $eq_total > 0 ? fmt_number($eq_hs) . ' hors service' : 'aucun équipement actif' ?></div>
       </div>
       <div class="kc">
-        <div class="kc-l">Interventions</div>
-        <div class="kc-v"><?= fmt_number($interv_ouvertes) ?></div>
-        <div class="kc-n">non résolues à ce jour<?php if ($interv_ouvertes > 0): ?>
-          · <?= fmt_number((int)($interv['equip'] ?? 0)) ?> équipement(s) concerné(s)<?php if (!empty($interv['plus_ancienne'])): ?>
-          · la plus ancienne du <?= h(fmt_date($interv['plus_ancienne'])) ?><?php endif; ?><?php endif; ?></div>
-        <?= kpi_lien('interventions.php', 'interventions', 'Voir les interventions') ?>
+        <div class="kc-l">En maintenance</div>
+        <div class="kc-v"><?= fmt_number($eq_maint) ?></div>
+        <div class="kc-n">équipement(s) parti(s) en réparation (ticket GLPI)<?php if ($eq_maint > 0 && $maint_plus_ancien): ?>
+          · le plus ancien envoyé le <?= h(fmt_date($maint_plus_ancien)) ?><?php endif; ?></div>
+        <?= kpi_lien('equipements.php?categorie=informatique&statut_stock=en_maintenance', 'equipements', 'Voir les équipements en maintenance') ?>
       </div>
     </div>
     <?php if ($eq_total > 0): ?>

@@ -578,7 +578,7 @@ function dash_v2_kpis(array $portee): array {
         $arg = array_merge($ae, $ac);
         $tot = (int)db_fetch_value("SELECT COUNT(*) FROM equipements WHERE actif=1 $we $wc", $arg);
         $hs  = (int)db_fetch_value("SELECT COUNT(*) FROM equipements WHERE actif=1 AND etat='hs' $we $wc", $arg);
-        $mt  = (int)db_fetch_value("SELECT COUNT(*) FROM equipements WHERE actif=1 AND etat='maintenance' $we $wc", $arg);
+        $mt  = (int)db_fetch_value("SELECT COUNT(*) FROM equipements WHERE actif=1 AND statut_stock='en_maintenance' $we $wc", $arg);
         $fc  = (int)db_fetch_value("SELECT COUNT(*) FROM equipements WHERE actif=1 AND date_fin_cycle IS NOT NULL AND date_fin_cycle <= (CURRENT_DATE + INTERVAL '30 days') $we $wc", $arg);
         $k = [
             ['libelle'=>'Parc actif','valeur'=>fmt_number($tot),'icone'=>'ph-desktop','ton'=>'b',
@@ -1450,28 +1450,28 @@ function dash_registre(): array {
         },
     ],
 
-    // ── Interventions du mois ─────────────────────────────────────────
+    // ── Équipements en maintenance ───────────────────────────────────
+    //    Les pannes et interventions se gèrent dans GLPI ; le bloc compte
+    //    les équipements partis en réparation, par site d'origine. La clé
+    //    'interventions' est gardée pour les tableaux de bord déjà composés.
     'interventions' => [
-        'titre'     => 'Interventions du mois',
-        'soustitre' => 'Maintenance par site',
-        'module'    => 'interventions',
-        'lien'      => ['/pages/interventions.php', 'Les interventions'],
+        'titre'     => 'Équipements en maintenance',
+        'soustitre' => 'Partis en réparation (ticket GLPI), par site',
+        'module'    => 'equipements',
+        'lien'      => ['/pages/equipements.php?statut_stock=en_maintenance', 'Les équipements en maintenance'],
         'donnees'   => function (array $p) {
             [$w, $args] = dash_filtre_site($p, 's.id');
             return db_fetch_all(
-                "SELECT s.nom AS site_nom, COUNT(im.id) AS nb
-                 FROM sites s
-                 LEFT JOIN interventions_maintenance im ON im.site_id = s.id
-                      AND EXTRACT(YEAR  FROM im.date_intervention) = EXTRACT(YEAR  FROM CURRENT_DATE)
-                      AND EXTRACT(MONTH FROM im.date_intervention) = EXTRACT(MONTH FROM CURRENT_DATE)
-                 WHERE s.actif=1 $w
+                "SELECT COALESCE(s.nom, 'Sans site') AS site_nom, COUNT(*) AS nb
+                 FROM equipements e
+                 LEFT JOIN sites s ON s.id = e.site_id
+                 WHERE e.actif=1 AND e.statut_stock='en_maintenance' $w
                  GROUP BY s.id, s.nom
-                 HAVING COUNT(im.id) > 0
                  ORDER BY nb DESC
                  LIMIT 10", $args);
         },
         'rendu' => function (array $d) {
-            if (!$d) { dash_vide('Aucune intervention ce mois-ci.', true); return; }
+            if (!$d) { dash_vide('Aucun équipement en maintenance.', true); return; }
             $max = max(array_map(fn($r) => (float)$r['nb'], $d)) ?: 1;
             foreach ($d as $r) {
                 $n = (float)$r['nb'];

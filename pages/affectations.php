@@ -33,6 +33,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
 
         $equip = db_fetch_one("SELECT * FROM equipements WHERE id=? AND actif=1", [$equip_id]);
         if (!$equip) json_response(false, 'Équipement introuvable ou inactif.');
+        if (($equip['statut_stock'] ?? '') === 'en_maintenance')
+            json_response(false, "Cet équipement est en maintenance : enregistrez son retour (Équipements) avant de l'affecter.");
 
         // ── UPLOAD BON DE LIVRAISON OBLIGATOIRE pour transfert/sortie vers un site
         $fichier_bl = null;

@@ -80,7 +80,12 @@ $STATUTS_STOCK = [
     'en_transit'             => ['En transit',       'ph-truck',        '#e0e7ff', '#3730a3'],
     // Manquant à l'inventaire puis déclaré perdu (Écarts équipements) : hors parc.
     'perdu'                  => ['Perdu',            'ph-question',     '#f3f4f6', '#6b7280'],
+    // Parti en réparation (ticket GLPI) : ni affectable ni transférable.
+    'en_maintenance'         => ['En maintenance',   'ph-wrench',       '#ede9fe', '#5b21b6'],
 ];
+// Envoi en maintenance (sql/migration_equipements_maintenance.sql) : les
+// pannes se gèrent dans GLPI, l'ERP suit le départ et le retour physiques.
+$maint_ok = (bool)db_fetch_value("SELECT to_regclass('public.maintenances_equipements') IS NOT NULL");
 
 // ── Amortissements OHADA (durées standard en mois)
 $ohada_durees = [
@@ -462,7 +467,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
                 [(int)($_POST['id'] ?? 0), $f_categorie]);
             if (!$avant) json_response(false, 'Équipement introuvable.');
             $st_avant = $avant['statut_stock'] ?? '';
-            if (in_array($st_avant, ['en_transit', 'affectation_en_cours', 'en_attente_affectation'], true)) {
+            if ($st_avant === 'en_maintenance') {
+                // Parti en réparation : il ne revient que par « Retour de maintenance ».
+                if ((int)$avant['site_id'] !== (int)$site_id)
+                    json_response(false, "Cet équipement est en maintenance : son site change au retour de maintenance.");
+                $statut_stock = 'en_maintenance';
+            } elseif (in_array($st_avant, ['en_transit', 'affectation_en_cours', 'en_attente_affectation'], true)) {
                 // En cours d'affectation ou de transfert : corriger la fiche ne
                 // doit ni le déplacer ni le sortir de son circuit.
                 if ((int)$avant['site_id'] !== (int)$site_id)
@@ -602,6 +612,111 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         json_response(true, $confirmations[$statut]);
     }
 
+    // ── ENVOI EN MAINTENANCE : la panne est suivie dans GLPI ; ici on
+    //    enregistre le départ physique (n° de ticket GLPI, destination), on
+    //    passe l'équipement « En maintenance » et on trace le mouvement, dont
+    //    le bon de transfert s'imprime depuis l'historique des mouvements.
+    if ($action === 'envoyer_maintenance') {
+        if (!$can_update) json_response(false, 'Accès refusé.');
+        if (!$maint_ok) json_response(false, "Migration manquante : sql/migration_equipements_maintenance.sql.");
+        $id      = (int)($_POST['id'] ?? 0);
+        $ticket  = trim((string)($_POST['ticket_glpi'] ?? ''));
+        $motif   = trim((string)($_POST['motif'] ?? ''));
+        $dest_id = (int)($_POST['destination_site_id'] ?? 0) ?: null;
+        $presta  = trim((string)($_POST['prestataire'] ?? ''));
+        if ($ticket === '') json_response(false, 'Le n° de ticket GLPI est obligatoire.');
+        if (mb_strlen($ticket) > 50) json_response(false, 'N° de ticket GLPI trop long.');
+        if (!$dest_id && $presta === '') json_response(false, 'Indiquez où part l\'équipement : un site ou un prestataire.');
+        if ($dest_id && $presta !== '') json_response(false, 'Choisissez un site ou un prestataire, pas les deux.');
+        if ($dest_id && !db_fetch_value("SELECT id FROM sites WHERE id=? AND actif=1", [$dest_id])) json_response(false, 'Site de destination introuvable.');
+        $eq = db_fetch_one("SELECT * FROM equipements WHERE id=? AND actif=1 AND categorie=?", [$id, $f_categorie]);
+        if (!$eq) json_response(false, 'Équipement introuvable.');
+        $avant = $eq['statut_stock'] ?? 'affecte';
+        if (!in_array($avant, ['affecte', 'en_stock', 'en_utilisation'], true))
+            json_response(false, "Seul un équipement en stock, affecté ou en utilisation peut partir en maintenance.");
+        if ($dest_id && (int)$dest_id === (int)($eq['site_id'] ?? 0))
+            json_response(false, "L'équipement est déjà sur ce site : choisissez le lieu de réparation.");
+        $dest_nom = $dest_id ? db_fetch_value("SELECT nom FROM sites WHERE id=?", [$dest_id]) : $presta;
+        db_begin();
+        try {
+            db_query("UPDATE equipements SET statut_stock='en_maintenance' WHERE id=? AND statut_stock=?", [$id, $avant]);
+            db_query("INSERT INTO mouvements_equipements (equipement_id, type, site_source_id, site_dest_id, notes, created_by)
+                      VALUES (?,?,?,?,?,?)",
+                [$id, 'maintenance', $eq['site_id'] ?: null, $dest_id,
+                 "Envoi en maintenance — ticket GLPI $ticket" . ($presta !== '' ? " — prestataire : $presta" : '') . ($motif !== '' ? " — $motif" : ''),
+                 $user['id']]);
+            $mvt = (int)db_last_id();
+            db_query("INSERT INTO maintenances_equipements
+                      (equipement_id, ticket_glpi, motif, site_origine_id, statut_avant, destination_site_id, prestataire, envoye_par, mouvement_envoi_id)
+                      VALUES (?,?,?,?,?,?,?,?,?)",
+                [$id, $ticket, $motif ?: null, $eq['site_id'] ?: null, $avant, $dest_id, $presta ?: null, $user['id'], $mvt]);
+            audit_log($user['id'], 'UPDATE', 'equipements', $id,
+                "Envoi en maintenance de {$eq['numero_serie_interne']} vers $dest_nom (ticket GLPI $ticket)");
+            db_commit();
+        } catch (Exception $e) {
+            db_rollback();
+            json_response(false, 'Erreur : ' . $e->getMessage());
+        }
+        json_response(true, "{$eq['numero_serie_interne']} est en maintenance (ticket GLPI $ticket). Le bon de transfert s'imprime depuis l'historique des mouvements.",
+            ['mouvement_id' => $mvt]);
+    }
+
+    // ── RETOUR DE MAINTENANCE : réparé → il revient sur un site (celui
+    //    d'origine par défaut) avec son statut d'avant ; irréparable → il
+    //    passe hors service.
+    if ($action === 'retour_maintenance') {
+        if (!$can_update) json_response(false, 'Accès refusé.');
+        if (!$maint_ok) json_response(false, "Migration manquante : sql/migration_equipements_maintenance.sql.");
+        $id     = (int)($_POST['id'] ?? 0);
+        $issue  = trim((string)($_POST['issue'] ?? ''));
+        $note   = trim((string)($_POST['note'] ?? ''));
+        $retour = (int)($_POST['retour_site_id'] ?? 0) ?: null;
+        if (!in_array($issue, ['repare', 'irreparable'], true)) json_response(false, 'Indiquez si l\'équipement est réparé ou irréparable.');
+        if ($issue === 'irreparable' && $note === '') json_response(false, 'Précisez pourquoi il est irréparable.');
+        $eq = db_fetch_one("SELECT * FROM equipements WHERE id=? AND actif=1 AND categorie=?", [$id, $f_categorie]);
+        if (!$eq) json_response(false, 'Équipement introuvable.');
+        $mx = db_fetch_one("SELECT * FROM maintenances_equipements WHERE equipement_id=? AND statut='en_cours' ORDER BY id DESC LIMIT 1", [$id]);
+        if (($eq['statut_stock'] ?? '') !== 'en_maintenance' || !$mx) json_response(false, "Cet équipement n'est pas en maintenance.");
+        if ($issue === 'repare') {
+            $retour = $retour ?: ((int)$mx['site_origine_id'] ?: null);
+            if ($retour && !db_fetch_value("SELECT id FROM sites WHERE id=? AND actif=1", [$retour])) json_response(false, 'Site de retour introuvable.');
+        }
+        $provenance = $mx['destination_site_id'] ? (int)$mx['destination_site_id'] : null;
+        db_begin();
+        try {
+            if ($issue === 'repare') {
+                // Retour au site d'origine : il reprend son statut d'avant ;
+                // sur un autre site (ou sans site) : affecté (ou en stock).
+                $meme = $retour && (int)$retour === (int)$mx['site_origine_id'];
+                $statut = $meme ? $mx['statut_avant'] : ($retour ? 'affecte' : 'en_stock');
+                db_query("UPDATE equipements SET statut_stock=?, site_id=? WHERE id=?", [$statut, $retour, $id]);
+                db_query("INSERT INTO mouvements_equipements (equipement_id, type, site_source_id, site_dest_id, notes, created_by)
+                          VALUES (?,?,?,?,?,?)",
+                    [$id, 'retour_maintenance', $provenance, $retour,
+                     "Retour de maintenance, réparé — ticket GLPI {$mx['ticket_glpi']}"
+                     . ($mx['prestataire'] ? " — prestataire : {$mx['prestataire']}" : '') . ($note !== '' ? " — $note" : ''), $user['id']]);
+            } else {
+                db_query("UPDATE equipements SET statut_stock='hs', etat='hs' WHERE id=?", [$id]);
+                db_query("INSERT INTO mouvements_equipements (equipement_id, type, site_source_id, notes, created_by)
+                          VALUES (?,?,?,?,?)",
+                    [$id, 'hs', $provenance, "Irréparable — ticket GLPI {$mx['ticket_glpi']} — $note", $user['id']]);
+            }
+            $mvt = (int)db_last_id();
+            db_query("UPDATE maintenances_equipements SET statut=?, retour_site_id=?, retour_notes=?, retour_par=?, retour_at=NOW(), mouvement_retour_id=?
+                      WHERE id=?", [$issue, $issue === 'repare' ? $retour : null, $note ?: null, $user['id'], $mvt, (int)$mx['id']]);
+            audit_log($user['id'], 'UPDATE', 'equipements', $id,
+                ($issue === 'repare' ? 'Retour de maintenance (réparé)' : 'Maintenance : irréparable, hors service')
+                . " de {$eq['numero_serie_interne']} (ticket GLPI {$mx['ticket_glpi']})");
+            db_commit();
+        } catch (Exception $e) {
+            db_rollback();
+            json_response(false, 'Erreur : ' . $e->getMessage());
+        }
+        json_response(true, $issue === 'repare'
+            ? "{$eq['numero_serie_interne']} est revenu de maintenance."
+            : "{$eq['numero_serie_interne']} est déclaré hors service (irréparable).", ['mouvement_id' => $mvt]);
+    }
+
     // Soft delete (actif=0), même effet que l'action 'delete' de
     // api/equipements.php mais contrôlé sur le module de la catégorie
     // (equipements / equipements_operationnel).
@@ -612,10 +727,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         if (!$eq) json_response(false,'Équipement introuvable.');
         if (in_array($eq['statut_stock'] ?? '', ['en_transit', 'affectation_en_cours', 'en_attente_affectation'], true))
             json_response(false, "Cet équipement est en cours d'affectation : terminez ou annulez l'affectation avant de le supprimer.");
-        $nb_interv = (int)db_fetch_value(
-            "SELECT COUNT(*) FROM interventions_maintenance WHERE equipement_id=? AND statut_apres <> 'resolu'", [$id]);
-        if ($nb_interv > 0)
-            json_response(false, "$nb_interv intervention(s) non résolue(s) sur cet équipement : clôturez-les avant de le supprimer.");
+        if (($eq['statut_stock'] ?? '') === 'en_maintenance')
+            json_response(false, "Cet équipement est en maintenance : enregistrez son retour avant de le supprimer.");
         db_query("UPDATE equipements SET actif=0 WHERE id=?", [$id]);
         audit_log($user['id'],'DELETE','equipements',$id,"Suppression {$eq['numero_serie_interne']}");
         json_response(true,'Équipement supprimé.');
@@ -647,9 +760,12 @@ if ($f_hors_stock)   { $where[] = "COALESCE(e.statut_stock,'') <> 'en_stock'"; }
 $equipements = db_fetch_all(
     "SELECT e.*, s.nom AS site_nom, n.libelle AS type_nom,
             " . ($equip_agent ? "TRIM(CONCAT(ag.nom,' ',ag.prenom)) AS agent_nom, ag.matricule AS agent_matricule," : "NULL AS agent_nom, NULL AS agent_matricule,") . "
-            -- Taux de pannes : interventions correctives / total interventions × 100
-            (SELECT COUNT(*) FROM interventions_maintenance i WHERE i.equipement_id=e.id AND i.type_action='maintenance_corrective') AS nb_curative,
-            (SELECT COUNT(*) FROM interventions_maintenance i WHERE i.equipement_id=e.id) AS nb_interventions_total,
+            " . ($maint_ok ? "
+            -- Maintenance (ticket GLPI) : envoi en cours et nombre d'envois.
+            (SELECT CONCAT(mx.ticket_glpi, '|', COALESCE(sd.nom, mx.prestataire, ''))
+               FROM maintenances_equipements mx LEFT JOIN sites sd ON sd.id = mx.destination_site_id
+              WHERE mx.equipement_id=e.id AND mx.statut='en_cours' ORDER BY mx.id DESC LIMIT 1) AS maint_en_cours,
+            (SELECT COUNT(*) FROM maintenances_equipements mx WHERE mx.equipement_id=e.id) AS nb_maintenances," : "NULL AS maint_en_cours, 0 AS nb_maintenances,") . "
             -- Valeur résiduelle OHADA (duree_vie_mois dans nomenclatures)
             CASE WHEN e.date_acquisition IS NOT NULL AND e.prix_achat > 0 AND COALESCE(e.duree_amortissement_mois, n.duree_vie_mois, 0) > 0
                  THEN GREATEST(0, ROUND(e.prix_achat - (e.prix_achat / COALESCE(e.duree_amortissement_mois, n.duree_vie_mois)) * (EXTRACT(YEAR FROM age(CURRENT_DATE, e.date_acquisition))*12 + EXTRACT(MONTH FROM age(CURRENT_DATE, e.date_acquisition))), 0))
@@ -823,7 +939,7 @@ include __DIR__ . '/../templates/header.php';
 .etat-neuf{background:#d1fae5;color:#065f46} .etat-bon{background:#dbeafe;color:#1d4ed8}
 .etat-usage{background:#fef3c7;color:#92400e} .etat-endomage,.etat-endommage{background:#fee2e2;color:#991b1b}
 .etat-hs{background:#1a1a1a;color:white}
-.taux-ok{color:var(--success-d);font-weight:700} .taux-warn{color:#f39c12;font-weight:700} .taux-danger{color:var(--danger-d);font-weight:700}
+
 </style>
 
 <?php if($import_result): ?>
@@ -1052,7 +1168,7 @@ include __DIR__ . '/../templates/header.php';
       <thead><tr>
         <th>N° interne</th><th>Marque</th><th>Modèle</th><th>N° série fabricant</th><th>Site</th>
         <th style="text-align:center">État</th>
-        <th style="text-align:center">Taux pannes</th>
+        <th style="text-align:center">Maintenance</th>
         <th style="text-align:center">Fin cycle</th>
         <th style="text-align:center">Statut stock</th>
         <?php if($can_update || $can_delete || $peut_cycle): ?><th class="eq-act" style="text-align:center">Actions</th><?php endif; ?>
@@ -1061,10 +1177,8 @@ include __DIR__ . '/../templates/header.php';
       <?php if(empty($equipements)): ?>
         <tr><td colspan="11" style="text-align:center;padding:40px;color:var(--muted)">Aucun équipement.</td></tr>
       <?php else: foreach($equipements as $e):
-        $nb_int = (int)($e['nb_interventions_total']??0);
-        $nb_cur = (int)($e['nb_curative']??0);
-        $taux   = $nb_int > 0 ? round($nb_cur/$nb_int*100) : 0;
-        $taux_cls = $taux >= 70 ? 'taux-danger' : ($taux >= 40 ? 'taux-warn' : 'taux-ok');
+        $nb_maint = (int)($e['nb_maintenances'] ?? 0);
+        [$mt_ticket, $mt_dest] = !empty($e['maint_en_cours']) ? explode('|', $e['maint_en_cours'], 2) + [1 => ''] : ['', ''];
         $days_left = $e['date_fin_cycle'] ? (int)round((strtotime($e['date_fin_cycle'])-time())/86400) : null;
       ?>
         <tr class="<?= $e['etat']==='hs'?'eq-hs':'' ?>" style="<?= $e['etat']==='hs'?'background:#fff5f5':'' ?>">
@@ -1075,9 +1189,11 @@ include __DIR__ . '/../templates/header.php';
           <td><?= h($e['site_nom']??'Non affecté') ?><?php if(!empty($e['emplacement'])): ?><div style="font-size:12px;color:var(--muted)"><?= h($e['emplacement']) ?></div><?php endif; ?><?php if(!empty($e['agent_nom'])): ?><div style="font-size:12px;color:var(--navy);font-weight:600"><i class="ph ph-user" aria-hidden="true"></i> <?= h($e['agent_nom']) ?></div><?php endif; ?></td>
           <td style="text-align:center"><span class="etat-badge etat-<?= $e['etat'] ?>"><?= ucfirst($e['etat']) ?></span></td>
           <td style="text-align:center">
-            <?php if($nb_int > 0): ?>
-            <span class="<?= $taux_cls ?>"><?= $taux ?>%</span>
-            <div style="font-size:12px;color:var(--muted)"><?= $nb_cur ?>/<?= $nb_int ?> int.</div>
+            <?php if($mt_ticket !== ''): ?>
+            <span style="font-size:12px;font-weight:700;color:#5b21b6">GLPI <?= h($mt_ticket) ?></span>
+            <div style="font-size:12px;color:var(--muted)"><?= h($mt_dest) ?></div>
+            <?php elseif($nb_maint > 0): ?>
+            <span style="font-size:12px;color:var(--muted)"><?= $nb_maint ?> envoi<?= $nb_maint > 1 ? 's' : '' ?></span>
             <?php else: ?><span style="color:var(--muted)">—</span><?php endif; ?>
           </td>
           <td style="text-align:center;font-size:12px">
@@ -1105,6 +1221,13 @@ include __DIR__ . '/../templates/header.php';
               <button class="btn btn-secondary btn-sm" title="Déclarer hors service" onclick="ouvrirCycle(<?= (int)$e['id'] ?>, 'hs', <?= htmlspecialchars(json_encode($e['numero_serie_interne']),ENT_QUOTES) ?>)"><i class="ph ph-x-circle" aria-hidden="true"></i></button>
               <?php endif; ?>
             <?php endif; ?>
+            <?php if($can_update && $maint_ok && (int)$e['actif'] === 1): ?>
+              <?php if (in_array($st_cur, ['affecte','en_stock','en_utilisation'], true)): ?>
+              <button class="btn btn-secondary btn-sm" title="Envoyer en maintenance (ticket GLPI)" aria-label="Envoyer en maintenance" onclick="ouvrirMaint(<?= (int)$e['id'] ?>, <?= htmlspecialchars(json_encode($e['numero_serie_interne']),ENT_QUOTES) ?>, <?= (int)($e['site_id'] ?? 0) ?>)"><i class="ph ph-wrench" aria-hidden="true"></i></button>
+              <?php elseif ($st_cur === 'en_maintenance'): ?>
+              <button class="btn btn-sm" style="background:#ede9fe;color:#5b21b6;border:1px solid #c4b5fd" title="Retour de maintenance" aria-label="Retour de maintenance" onclick="ouvrirRetourMaint(<?= (int)$e['id'] ?>, <?= htmlspecialchars(json_encode($e['numero_serie_interne'] . ($mt_ticket !== '' ? " — GLPI $mt_ticket" : '')),ENT_QUOTES) ?>)"><i class="ph ph-arrow-u-down-left" aria-hidden="true"></i></button>
+              <?php endif; ?>
+            <?php endif; ?>
             <?php if($can_update): ?>
             <button class="btn btn-secondary btn-sm" onclick="modifierEquip(<?= htmlspecialchars(json_encode($e),ENT_QUOTES) ?>)"><i class="ph ph-pencil-simple" aria-hidden="true"></i></button>
             <?php endif; ?>
@@ -1119,6 +1242,120 @@ include __DIR__ . '/../templates/header.php';
     </table>
   </div>
 </div>
+
+<?php if ($can_update && $maint_ok): ?>
+<div id="modalMaint" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:1000;align-items:center;justify-content:center;padding:20px">
+  <div style="background:white;border-radius:18px;padding:24px;width:480px;max-width:95vw;box-shadow:0 20px 60px rgba(0,0,0,.25)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <h3 style="font-family:'Plus Jakarta Sans',sans-serif;font-size:16px;font-weight:800;color:var(--navy)" id="maintTitre"></h3>
+      <button type="button" aria-label="Fermer" onclick="fermerMaint()" style="background:none;border:none;font-size:22px;cursor:pointer"><i class="ph ph-x" aria-hidden="true"></i></button>
+    </div>
+    <div id="maintEquip" style="font-family:monospace;font-size:13px;color:var(--muted);margin-bottom:12px"></div>
+    <div id="maintAlert"></div>
+    <div id="maintEnvoi">
+      <div class="form-group"><label for="mtTicket">N° de ticket GLPI *</label>
+        <input type="text" class="form-control" id="mtTicket" maxlength="50" placeholder="Ex. 2026-1234"></div>
+      <div class="form-group"><label for="mtDest">Part vers *</label>
+        <select class="form-control" id="mtDest" onchange="document.getElementById('mtPrestaGrp').style.display=this.value==='presta'?'':'none'">
+          <option value="">— Choisir —</option>
+          <option value="presta">Un prestataire externe</option>
+          <optgroup label="Un site de l'ERP (atelier, siège, magasin…)">
+            <?php foreach ($sites_list as $s): ?><option value="<?= (int)$s['id'] ?>"><?= h($s['nom']) ?></option><?php endforeach; ?>
+          </optgroup>
+        </select></div>
+      <div class="form-group" id="mtPrestaGrp" style="display:none"><label for="mtPresta">Prestataire *</label>
+        <input type="text" class="form-control" id="mtPresta" maxlength="150" placeholder="Nom du prestataire"></div>
+      <div class="form-group"><label for="mtMotif">Motif <span style="font-weight:400;color:var(--muted)">(facultatif)</span></label>
+        <input type="text" class="form-control" id="mtMotif" maxlength="200" placeholder="Panne constatée"></div>
+      <div style="font-size:12px;color:var(--muted)">L'équipement passe « En maintenance » : il ne peut plus être affecté ni transféré jusqu'à son retour. Le bon de transfert s'imprime depuis l'historique des mouvements.</div>
+    </div>
+    <div id="maintRetour">
+      <div class="form-group"><label>Issue *</label>
+        <div style="display:flex;gap:16px;font-size:14px">
+          <label style="font-weight:600"><input type="radio" name="mtIssue" value="repare" onchange="mtIssue()"> Réparé</label>
+          <label style="font-weight:600"><input type="radio" name="mtIssue" value="irreparable" onchange="mtIssue()"> Irréparable</label>
+        </div></div>
+      <div class="form-group" id="mtRetourGrp" style="display:none"><label for="mtRetourSite">Revient sur le site</label>
+        <select class="form-control" id="mtRetourSite">
+          <option value="">Son site d'origine</option>
+          <?php foreach ($sites_list as $s): ?><option value="<?= (int)$s['id'] ?>"><?= h($s['nom']) ?></option><?php endforeach; ?>
+        </select></div>
+      <div class="form-group"><label for="mtNote" id="mtNoteLbl">Note</label>
+        <input type="text" class="form-control" id="mtNote" maxlength="200"></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:6px">
+      <button type="button" class="btn btn-secondary" onclick="fermerMaint()">Annuler</button>
+      <button type="button" class="btn btn-primary" id="maintBtn" onclick="confirmerMaint(this)"></button>
+    </div>
+  </div>
+</div>
+<script>
+let maintCible = null;
+function ouvrirMaint(id, numero, siteId){
+  maintCible = {id, mode:'envoi'};
+  document.getElementById('maintTitre').textContent = 'Envoyer en maintenance';
+  document.getElementById('maintBtn').textContent = 'Envoyer en maintenance';
+  document.getElementById('maintEquip').textContent = numero || '';
+  document.getElementById('maintEnvoi').style.display = '';
+  document.getElementById('maintRetour').style.display = 'none';
+  ['mtTicket','mtPresta','mtMotif'].forEach(i => document.getElementById(i).value = '');
+  const dest = document.getElementById('mtDest'); dest.value = '';
+  [...dest.options].forEach(o => o.disabled = siteId && o.value === String(siteId));
+  document.getElementById('mtPrestaGrp').style.display = 'none';
+  document.getElementById('maintAlert').innerHTML = '';
+  document.getElementById('modalMaint').style.display = 'flex';
+  setTimeout(() => document.getElementById('mtTicket').focus(), 50);
+}
+function ouvrirRetourMaint(id, numero){
+  maintCible = {id, mode:'retour'};
+  document.getElementById('maintTitre').textContent = 'Retour de maintenance';
+  document.getElementById('maintBtn').textContent = 'Enregistrer le retour';
+  document.getElementById('maintEquip').textContent = numero || '';
+  document.getElementById('maintEnvoi').style.display = 'none';
+  document.getElementById('maintRetour').style.display = '';
+  document.querySelectorAll('input[name=mtIssue]').forEach(r => r.checked = false);
+  document.getElementById('mtRetourSite').value = '';
+  document.getElementById('mtNote').value = '';
+  mtIssue();
+  document.getElementById('maintAlert').innerHTML = '';
+  document.getElementById('modalMaint').style.display = 'flex';
+}
+function mtIssue(){
+  const v = (document.querySelector('input[name=mtIssue]:checked') || {}).value || '';
+  document.getElementById('mtRetourGrp').style.display = v === 'repare' ? '' : 'none';
+  document.getElementById('mtNoteLbl').textContent = v === 'irreparable' ? 'Motif *' : 'Note (facultatif)';
+}
+function fermerMaint(){ document.getElementById('modalMaint').style.display = 'none'; }
+async function confirmerMaint(btn){
+  const alerte = document.getElementById('maintAlert');
+  const err = m => { alerte.innerHTML = '<div class="alert alert-danger">' + echapper(m) + '</div>'; };
+  let data;
+  if (maintCible.mode === 'envoi') {
+    const ticket = document.getElementById('mtTicket').value.trim();
+    const dest = document.getElementById('mtDest').value;
+    const presta = document.getElementById('mtPresta').value.trim();
+    if (!ticket) return err('Le n° de ticket GLPI est obligatoire.');
+    if (!dest) return err("Indiquez où part l'équipement.");
+    if (dest === 'presta' && !presta) return err('Indiquez le prestataire.');
+    data = {action:'envoyer_maintenance', id:maintCible.id, ticket_glpi:ticket, motif:document.getElementById('mtMotif').value.trim(),
+            destination_site_id: dest === 'presta' ? '' : dest, prestataire: dest === 'presta' ? presta : ''};
+  } else {
+    const issue = (document.querySelector('input[name=mtIssue]:checked') || {}).value || '';
+    const note = document.getElementById('mtNote').value.trim();
+    if (!issue) return err("Indiquez si l'équipement est réparé ou irréparable.");
+    if (issue === 'irreparable' && !note) return err('Précisez pourquoi il est irréparable.');
+    data = {action:'retour_maintenance', id:maintCible.id, issue, note, retour_site_id: issue === 'repare' ? document.getElementById('mtRetourSite').value : ''};
+  }
+  btn.disabled = true;
+  const d = await ap(data);
+  btn.disabled = false;
+  if (!d.success) return err(d.message);
+  fermerMaint();
+  toast(d.message, 'success');
+  setTimeout(() => location.reload(), 900);
+}
+</script>
+<?php endif; ?>
 
 <?php if ($peut_cycle): ?>
 <div id="modalCycle" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:1000;align-items:center;justify-content:center;padding:20px">

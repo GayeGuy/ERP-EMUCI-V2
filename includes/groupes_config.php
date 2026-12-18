@@ -221,10 +221,6 @@ function _groupes_def(): array {
                 ['label'=>'Point journalier',       'icon'=>'ph-clipboard-text',
                  'url'=>'pages/operations/point_journalier.php','active_keys'=>['operations'],
                  'perm'=>['operations','can_read']],
-                ['label'=>'Demande d\'intervention','icon'=>'ph-warning-circle',
-                 'url'=>'pages/interventions.php','active_keys'=>['interventions'],
-                 'perm'=>['interventions','can_read'],
-                 'roles_exclude'=>['coordinateur_site']],
                 // Commandes dans OPERATIONS uniquement pour les profils sans STOCK
                 ['label'=>'Commandes',              'icon'=>'ph-shopping-cart',
                  'url'=>'pages/commandes.php','active_keys'=>['commandes'],
@@ -252,14 +248,11 @@ function _groupes_def(): array {
         'INFORMATIQUE' => [
             'icon'        => 'ph-desktop-tower',
             'titre'       => 'Informatique',
-            'description' => 'Interventions maintenance, rapports IT et affectations support',
+            'description' => 'Rapports IT et affectations support (pannes et interventions : GLPI)',
             'couleur'     => '#06033A',
             'gradient'    => 'linear-gradient(135deg, #06033A 0%, #3B4FBE 100%)',
-            'first_page'  => 'pages/interventions.php',
+            'first_page'  => 'pages/rapport_journalier.php',
             'nav' => [
-                ['label'=>'Interventions',    'icon'=>'ph-wrench',
-                 'url'=>'pages/interventions.php','active_keys'=>['interventions'],
-                 'perm'=>['interventions','can_read']],
                 ['label'=>'Rapport journalier','icon'=>'ph-file-text',
                  'url'=>'pages/rapport_journalier.php','active_keys'=>['rapport_journalier'],
                  'perm'=>['rapport_journalier','can_read']],
