@@ -3,7 +3,9 @@
 //  cron/finance_sync.php — Finance : paiements CIL et recalcul du suivi
 //
 //  php cron/finance_sync.php            paiements CIL récents (API), puis
-//                                       recalcul si l'API a apporté du nouveau
+//                                       recalcul si l'API a apporté du nouveau,
+//                                       puis un lot de chronos Reimmat (API
+//                                       post.digimmat.ci, FIN_REIMAT_PAR_PASSAGE VIN)
 //  php cron/finance_sync.php --complet  recalcul même sans nouveau paiement
 //                                       (prend en compte les imports du jour)
 //
@@ -41,25 +43,39 @@ try {
     $erreur = true;
 }
 
-if (!$complet && !$b['ajoutees'] && !$b['maj']) {
-    $journal('rien de nouveau, pas de recalcul.');
-    exit($erreur ? 1 : 0);
-}
-
 // Recalcul lancé à la main (imports, tarifs) en cours : on attend qu'il
 // finisse, 10 minutes au plus.
-for ($essai = 1; ; $essai++) {
+if ($complet || $b['ajoutees'] || $b['maj']) {
+    for ($essai = 1; ; $essai++) {
+        try {
+            $c = fin_consolider();
+            $journal("recalcul : {$c['dossiers']} dossier(s), {$c['modifies']} modifié(s), {$c['supprimes']} supprimé(s), "
+                   . round($c['duree_ms'] / 1000) . ' s.');
+            break;
+        } catch (FinRecalculEnCours $e) {
+            if ($essai >= 20) { $journal('recalcul : un autre recalcul occupe la base depuis 10 minutes, abandon.'); $erreur = true; break; }
+            sleep(30);
+        } catch (Throwable $e) {
+            $journal('recalcul : ' . $e->getMessage());
+            $erreur = true;
+            break;
+        }
+    }
+} else {
+    $journal('rien de nouveau, pas de recalcul.');
+}
+
+// Chronos Reimmat : un lot de VIN par passage (l'historique se remplit en
+// quelques passages), rattachés aussitôt aux dossiers, sans recalcul.
+if (fin_reimat_pret()) {
     try {
-        $c = fin_consolider();
-        $journal("recalcul : {$c['dossiers']} dossier(s), {$c['modifies']} modifié(s), {$c['supprimes']} supprimé(s), "
-               . round($c['duree_ms'] / 1000) . ' s.');
-        break;
-    } catch (FinRecalculEnCours $e) {
-        if ($essai >= 20) { $journal('recalcul : un autre recalcul occupe la base depuis 10 minutes, abandon.'); exit(1); }
-        sleep(30);
+        $r = fin_sync_reimat(null);
+        $journal("API Reimmat : {$r['lignes']} VIN interrogé(s), {$r['trouves']} chrono(s) trouvé(s) dont {$r['ajoutees']} nouveau(x), "
+               . "{$r['inconnus']} sans dossier payé, {$r['rejetees']} en erreur, {$r['rattaches']} dossier(s) complété(s), "
+               . "{$r['restants']} VIN restant(s), " . round($r['duree_ms'] / 1000) . ' s.');
     } catch (Throwable $e) {
-        $journal('recalcul : ' . $e->getMessage());
-        exit(1);
+        $journal('API Reimmat : ' . $e->getMessage());
+        $erreur = true;
     }
 }
 exit($erreur ? 1 : 0);

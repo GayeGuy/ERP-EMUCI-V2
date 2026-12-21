@@ -15,6 +15,8 @@
 //      (migration_finance_04 ; avant l'ouverture CIL, seule trace du dossier)
 //    · point caisse               paiements (reliquats, prix complet) → fin_src_paiements
 //      (migration_finance_05)
+//    · API Reimmat (post.digimmat.ci)  chrono et paiement Reimmat  → fin_src_reimat
+//      (migration_finance_09 ; interrogée par VIN, par lots, tâche planifiée)
 //
 //  Chaque import met à jour sa table sans doublon (clé naturelle de la
 //  source) ; fin_consolider() reconstruit ensuite fin_dossiers, un dossier
@@ -44,6 +46,23 @@ const FIN_SYNC_AUTO_HEURES = 12;
 // NSIIV, VIN, plaques et immatriculations reliés, recalcul complet.
 const FIN_PERIMETRE_MAX = 1000;
 
+// API Reimmat (post.digimmat.ci) : dernier dossier de réimmatriculation payé
+// d'un VIN (chrono REIMSTA…, date de paiement). Les dossiers Reimmat gardent
+// leur NSIIV pour clé ; le chrono s'affiche à la place du NSIIV.
+const FIN_API_REIMAT = 'https://post.digimmat.ci/api/reimat/paye/%s';
+// VIN interrogés par passage de la tâche planifiée (environ 5 minutes) et
+// appels simultanés : l'API les traite l'un après l'autre et se bloque
+// parfois au-delà de deux (mesuré le 21/12/2026 : 10 simultanés, un appel sur
+// cinq sans réponse). L'historique se remplit en une quinzaine de passages.
+const FIN_REIMAT_PAR_PASSAGE = 2000;
+const FIN_REIMAT_SIMULTANES  = 2;
+// Paiement rattaché au dossier Reimmat du véhicule reçu au plus tôt ce nombre
+// de jours avant lui (le paiement précède normalement l'enrôlement).
+const FIN_REIMAT_TOLERANCE_JOURS = 2;
+// L'API ne connaît que les paiements depuis le 02/11/2026 (constaté le
+// 21/12/2026) : seuls les dossiers reçus depuis cette date sont interrogés.
+const FIN_REIMAT_DEPUIS = '2026-11-01';
+
 // Un recalcul du suivi est déjà en cours (verrou pris par un autre).
 class FinRecalculEnCours extends RuntimeException {}
 
@@ -56,6 +75,7 @@ const FIN_SOURCES = [
     'optoplate' => 'OptoPlate',
     'bons'      => 'Bons concessionnaire',
     'paiements' => 'Point caisse',
+    'api_reimat' => 'API Reimmat',
 ];
 
 // Table et clé de chaque source importée.
@@ -190,6 +210,17 @@ function fin_vin_divergent_pret(): bool {
     if ($ok === null) {
         try { $ok = (bool)db_fetch_value("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
                 AND table_name = 'fin_dossiers' AND column_name = 'a_vin_divergent'"); }
+        catch (Throwable $e) { $ok = false; }
+    }
+    return $ok;
+}
+
+// Chronos Reimmat (migration_finance_09) installés ?
+function fin_reimat_pret(): bool {
+    static $ok = null;
+    if ($ok === null) {
+        try { $ok = (bool)db_fetch_value("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                AND table_name = 'fin_dossiers' AND column_name = 'chrono_reimmat'"); }
         catch (Throwable $e) { $ok = false; }
     }
     return $ok;
@@ -1077,6 +1108,161 @@ function fin_sync_recente(?int $uid): array {
     return fin_sync_cil($du, date('Y-m-d'), $uid) + ['du' => $du];
 }
 
+// ── API Reimmat ────────────────────────────────────────────────
+
+// Interroge l'API Reimmat pour ces VIN, FIN_REIMAT_SIMULTANES à la fois.
+// resultats : VIN → ['chrono', 'date'] si un dossier payé est trouvé, false
+// s'il n'y en a pas ; un VIN en erreur (réseau, réponse inattendue) n'y
+// figure pas et sera redemandé. Après 20 erreurs sans aucune réponse valable,
+// l'API est jugée injoignable : on s'arrête là.
+function fin_api_reimat(array $vins, int $simultanes = FIN_REIMAT_SIMULTANES): array {
+    $file = array_values(array_unique(array_filter(array_map(fn($v) => strtoupper(trim((string)$v)), $vins),
+        fn($v) => preg_match('/^[A-Z0-9]{5,25}$/', $v))));
+    $res = []; $erreurs = 0; $derniere = null; $i = 0; $actifs = []; $stop = false;
+    $mh = curl_multi_init();
+    $lancer = function () use (&$i, &$actifs, $file, $mh): void {
+        $vin = $file[$i++];
+        $ch = curl_init(sprintf(FIN_API_REIMAT, rawurlencode($vin)));
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 10,      // réponse en 0,5 s ; au-delà, appel bloqué
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_USERAGENT      => 'ERP-EMUCI',
+            CURLOPT_HTTPHEADER     => ['Accept: application/json'],
+        ]);
+        curl_multi_add_handle($mh, $ch);
+        $actifs[spl_object_id($ch)] = $vin;
+    };
+    while ($i < count($file) && count($actifs) < max(1, $simultanes)) $lancer();
+    while ($actifs) {
+        curl_multi_exec($mh, $en_cours);
+        while ($info = curl_multi_info_read($mh)) {
+            $ch = $info['handle'];
+            $vin = $actifs[spl_object_id($ch)];
+            unset($actifs[spl_object_id($ch)]);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $d = json_decode((string)curl_multi_getcontent($ch), true);
+            $chrono = is_array($d) ? strtoupper(trim((string)($d['data']['num_chrono'] ?? ''))) : '';
+            if ($code === 200 && ($d['status'] ?? '') === 'SUCCESS' && preg_match('/^[A-Z0-9.\/-]{4,30}$/', $chrono)) {
+                $date = (string)($d['data']['date_paiement'] ?? '');
+                $res[$vin] = ['chrono' => $chrono, 'date' => strtotime($date) ? date('Y-m-d H:i:s', strtotime($date)) : null];
+            } elseif ($code === 404 && is_array($d) && ($d['status'] ?? '') === 'NOT_FOUND') {
+                $res[$vin] = false;
+            } else {
+                $erreurs++;
+                $derniere = $info['result'] !== CURLE_OK ? 'API Reimmat injoignable : ' . curl_error($ch)
+                          : "API Reimmat : réponse HTTP $code inattendue.";
+                if ($erreurs >= 20 && !$res) $stop = true;
+            }
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+            if (!$stop && $i < count($file)) $lancer();
+        }
+        if ($actifs) curl_multi_select($mh, 1.0);
+    }
+    curl_multi_close($mh);
+    return ['resultats' => $res, 'erreurs' => $erreurs, 'derniere_erreur' => $derniere,
+            'non_interroges' => count($file) - $i];
+}
+
+// Rattache les chronos Reimmat aux dossiers Reimmat de la table $t
+// (fin_dossiers, ou fin_t_new pendant le recalcul) : chaque dossier reçoit le
+// dernier paiement de son véhicule antérieur à sa réception (tolérance
+// FIN_REIMAT_TOLERANCE_JOURS) ; un même paiement va au premier dossier reçu
+// après lui. $vins : seulement les dossiers de ces véhicules.
+function fin_reimat_rattacher(string $t, ?array $vins = null): int {
+    $tol = (int)FIN_REIMAT_TOLERANCE_JOURS;
+    return db_query("UPDATE $t d SET chrono_reimmat = m.num_chrono, date_paiement_reimmat = m.date_paiement
+        FROM (SELECT DISTINCT ON (c.num_chrono) c.cle, c.num_chrono, c.date_paiement
+              FROM (SELECT DISTINCT ON (x.cle) x.cle, x.date_reception, r.num_chrono, r.date_paiement
+                    FROM $t x JOIN fin_src_reimat r ON r.vin = x.vin
+                    WHERE x.canal = 'REIMMAT'" . ($vins !== null ? " AND x.vin = ANY (?::text[])" : '') . "
+                      AND (x.date_reception IS NULL OR r.date_paiement IS NULL
+                           OR r.date_paiement::date <= x.date_reception::date + $tol)
+                    ORDER BY x.cle, r.date_paiement DESC NULLS LAST) c
+              ORDER BY c.num_chrono, c.date_reception NULLS LAST, c.cle) m
+        WHERE m.cle = d.cle
+          AND (d.chrono_reimmat, d.date_paiement_reimmat) IS DISTINCT FROM (m.num_chrono, m.date_paiement)",
+        $vins !== null ? [fin_pg_liste($vins)] : [])->rowCount();
+}
+
+// Enregistre les réponses de l'API (chronos, VIN interrogés) et rattache les
+// chronos aux dossiers de ces véhicules.
+function fin_reimat_enregistrer(array $resultats): array {
+    $lignes = [];
+    foreach ($resultats as $vin => $r) if ($r) $lignes[$r['chrono']] = ['num_chrono' => $r['chrono'], 'vin' => (string)$vin, 'date_paiement' => $r['date']];
+    $n = fin_upsert('fin_src_reimat', 'num_chrono', array_values($lignes));
+    foreach (array_chunk(array_keys($resultats), 2000) as $lot) {
+        $ph = []; $pr = [];
+        foreach ($lot as $vin) { $ph[] = '(?, ?, CURRENT_TIMESTAMP)'; array_push($pr, (string)$vin, $resultats[$vin] ? 't' : 'f'); }
+        db_query("INSERT INTO fin_reimat_interrogations (vin, trouve, interroge_le) VALUES " . implode(', ', $ph) . "
+                  ON CONFLICT (vin) DO UPDATE SET trouve = EXCLUDED.trouve, interroge_le = EXCLUDED.interroge_le", $pr);
+    }
+    $n['rattaches'] = $resultats ? fin_reimat_rattacher('fin_dossiers', array_map('strval', array_keys($resultats))) : 0;
+    $n['trouves'] = count($lignes);
+    $n['inconnus'] = count(array_filter($resultats, fn($r) => $r === false));
+    return $n;
+}
+
+// VIN des dossiers Reimmat encore sans chrono, reçus depuis FIN_REIMAT_DEPUIS,
+// à interroger : jamais interrogés, reçus depuis la dernière interrogation, ou récents (30 jours :
+// redemandés une fois par jour, le paiement pouvant être enregistré en
+// retard). Les plus récents d'abord.
+function fin_reimat_a_interroger_sql(): string {
+    return "FROM fin_dossiers d LEFT JOIN fin_reimat_interrogations q ON q.vin = d.vin
+        WHERE d.canal = 'REIMMAT' AND d.chrono_reimmat IS NULL AND d.vin ~ '^[A-Z0-9]{5,25}$'
+          AND COALESCE(d.date_reception::date, d.date_ref) >= DATE '" . FIN_REIMAT_DEPUIS . "'
+          AND (q.vin IS NULL OR q.interroge_le < d.date_reception
+               OR (q.interroge_le < CURRENT_TIMESTAMP - interval '1 day' AND d.date_ref >= CURRENT_DATE - 30))";
+}
+
+// Un lot de VIN Reimmat (tâche planifiée). Inscrit au journal des imports.
+function fin_sync_reimat(?int $uid, int $max = FIN_REIMAT_PAR_PASSAGE): array {
+    $t0 = microtime(true);
+    @set_time_limit(0);
+    $vins = array_column(db_fetch_all("SELECT d.vin " . fin_reimat_a_interroger_sql() . "
+        GROUP BY d.vin ORDER BY MAX(COALESCE(d.date_reception::date, d.date_ref)) DESC NULLS LAST, d.vin LIMIT " . max(1, $max)), 'vin');
+    $api = $vins ? fin_api_reimat($vins) : ['resultats' => [], 'erreurs' => 0, 'derniere_erreur' => null, 'non_interroges' => 0];
+    if ($vins && !$api['resultats'] && $api['erreurs']) throw new RuntimeException($api['derniere_erreur']);
+    db_begin();
+    try {
+        $n = fin_reimat_enregistrer($api['resultats']);
+        $bilan = [
+            'source' => 'api_reimat', 'libelle' => FIN_SOURCES['api_reimat'],
+            'lignes' => count($api['resultats']) + $api['erreurs'],
+            'ajoutees' => $n['ajoutees'], 'maj' => $n['maj'],
+            'inchangees' => count($api['resultats']) - $n['ajoutees'] - $n['maj'],
+            'rejetees' => $api['erreurs'], 'rejets' => $api['erreurs'] ? [$api['derniere_erreur']] : [],
+            'duree_ms' => (int)round((microtime(true) - $t0) * 1000),
+            'trouves' => $n['trouves'], 'inconnus' => $n['inconnus'], 'rattaches' => $n['rattaches'],
+        ];
+        if ($vins) $bilan['import_id'] = fin_journaliser('api_reimat', null, $bilan, $uid);
+        db_commit();
+    } catch (Throwable $e) {
+        db_rollback();
+        throw $e;
+    }
+    $bilan['restants'] = (int)db_fetch_value("SELECT COUNT(DISTINCT d.vin) " . fin_reimat_a_interroger_sql());
+    return $bilan;
+}
+
+// Un dossier Reimmat (fiche, « Actualiser depuis l'API Reimmat »).
+function fin_reimat_par_vin(string $vin): ?array {
+    $api = fin_api_reimat([$vin]);
+    if (!$api['resultats']) throw new RuntimeException($api['derniere_erreur'] ?? 'VIN invalide.');
+    db_begin();
+    try { fin_reimat_enregistrer($api['resultats']); db_commit(); }
+    catch (Throwable $e) { db_rollback(); throw $e; }
+    return reset($api['resultats']) ?: null;
+}
+
+// Avancement de l'historique Reimmat (écran Imports).
+function fin_reimat_avancement(): array {
+    return db_fetch_one("SELECT COUNT(*) AS dossiers, COUNT(chrono_reimmat) AS avec_chrono,
+            COUNT(*) FILTER (WHERE chrono_reimmat IS NULL AND EXISTS (SELECT 1 FROM fin_reimat_interrogations q WHERE q.vin = d.vin)) AS interroges_sans
+        FROM fin_dossiers d WHERE canal = 'REIMMAT'") + ['restants' => (int)db_fetch_value("SELECT COUNT(DISTINCT d.vin) " . fin_reimat_a_interroger_sql())];
+}
+
 // ── Consolidation ──────────────────────────────────────────────
 
 // Tableau PHP → tableau PostgreSQL littéral (paramètre « ?::text[] »), vide compris.
@@ -1361,6 +1547,8 @@ function fin_consolider(?array $p = null): array {
         if ($tp) array_push($cols, 'montant_cil_presume', 'trop_percu', 'a_trop_percu');
         $vd = fin_vin_divergent_pret();
         if ($vd) array_push($cols, 'vins_autres', 'a_vin_divergent');   // calculés plus bas
+        $rm = fin_reimat_pret();
+        if ($rm) array_push($cols, 'chrono_reimmat', 'date_paiement_reimmat');   // rattachés plus bas
         // Ancien prix CIL présumé et trop-perçu : ne concernent que les dossiers
         // payés en caisse, recalculés après coup sur ces seules lignes (plus bas).
         $paye = 'z.montant_paye';
@@ -1487,7 +1675,7 @@ function fin_consolider(?array $p = null): array {
                 CASE WHEN z.sans_rec AND z.montant_attendu IS NOT NULL THEN GREATEST(z.montant_attendu - COALESCE($paye, 0), 0) END,
                 z.est_pose AND z.sans_rec AND z.montant_attendu IS NOT NULL
                     AND COALESCE($paye, 0) < z.montant_attendu - " . (int)FIN_TOLERANCE_ECART : '') . ($tp ? ",
-                NULL::numeric, NULL::numeric, false" : '') . ($vd ? ", NULL, false" : '') . "
+                NULL::numeric, NULL::numeric, false" : '') . ($vd ? ", NULL, false" : '') . ($rm ? ", NULL, NULL::timestamp" : '') . "
             FROM (
                 -- Dossier rattaché à plusieurs sites (pas encore posé) dont la
                 -- formule retenue est une formule par site : il attend la pose,
@@ -1614,6 +1802,8 @@ function fin_consolider(?array $p = null): array {
                       GROUP BY l.cle) v
                 WHERE v.cle = n.cle");
         }
+        // Chrono Reimmat (API post.digimmat.ci) : affiché à la place du NSIIV.
+        if ($rm) fin_reimat_rattacher('fin_t_new');
         if ($tp) {
             // Décisions prises quand le dossier avait pour clé son VIN : reportées
             // sur le dossier BKE / KGO du véhicule s'il n'en a qu'un (sinon la
@@ -1690,7 +1880,9 @@ function fin_periode_sql(string $periode): string {
         // Sans paiement CIL ni réception (posé connu seulement d'OptoPlate / X3,
         // bon pas encore ouvert…) : date de référence du dossier (pose, caisse,
         // réception du bon), sinon le dossier n'entrerait dans aucune période.
-        default:          return 'COALESCE(date_paiement, date_reception::date, date_ref)';
+        // Reimmat : date de paiement de l'API Reimmat.
+        default:          return 'COALESCE(date_paiement, ' . (fin_reimat_pret() ? 'date_paiement_reimmat::date, ' : '')
+                               . 'date_reception::date, date_ref)';
     }
 }
 
@@ -1710,18 +1902,20 @@ function fin_filtres_sql(array $f): array {
     if (!empty($f['anomalie'])) {
         if (isset(fin_anomalies()[$f['anomalie']])) $w[] = $f['anomalie'];
         elseif ($f['anomalie'] === 'bon')        $w[] = 'paye_par_bon';
-        // Sans chrono CIL : bons pas encore ouverts, Reimmat (NSIIV), opérations
+        // Sans chrono : bons pas encore ouverts, Reimmat sans chrono (NSIIV), opérations
         // spéciales, posés connus seulement d'OptoPlate / X3.
-        elseif ($f['anomalie'] === 'sans_chrono') $w[] = 'chrono IS NULL';
+        elseif ($f['anomalie'] === 'sans_chrono') $w[] = fin_sans_chrono_sql();
         elseif ($f['anomalie'] === 'toutes')     $w[] = '(' . implode(' OR ', array_keys(fin_anomalies())) . ')';
     }
     if (!empty($f['caisse']) && fin_paiements_pret() && ($c = fin_situation_caisse_sql($f['caisse']))) $w[] = $c;
     if (!empty($f['q'])) {
         $q = strtoupper(trim($f['q']));
         // N° de bon : zéros de tête ignorés (« 2256 » trouve « 0002256 »).
-        $w[] = "(vin = ? OR chrono = ? OR nsiiv = ? OR immat = ? OR vin LIKE ? OR chrono LIKE ?
+        $rm = fin_reimat_pret();
+        $w[] = "(vin = ? OR chrono = ? OR nsiiv = ? OR immat = ? OR vin LIKE ? OR chrono LIKE ?"
+             . ($rm ? " OR chrono_reimmat = ?" : '') . "
                  OR NULLIF(ltrim(upper(n_bon), '0'), '') = NULLIF(ltrim(?, '0'), ''))";
-        array_push($p, $q, $q, $q, $q, $q . '%', $q . '%', $q);
+        array_push($p, $q, $q, $q, $q, $q . '%', $q . '%', ...($rm ? [$q] : []), ...[$q]);
     }
     return [implode(' AND ', $w), $p];
 }
@@ -1736,7 +1930,7 @@ function fin_kpis(string $where, array $p): array {
             COUNT(*) FILTER (WHERE etape = 'pose') AS n_pose,
             COUNT(*) FILTER (WHERE est_reconcilie) AS n_reconcilies,
             COUNT(*) FILTER (WHERE paye_par_bon) AS n_bon,
-            COUNT(*) FILTER (WHERE chrono IS NULL) AS n_sans_chrono,
+            COUNT(*) FILTER (WHERE " . fin_sans_chrono_sql() . ") AS n_sans_chrono,
             COALESCE(SUM(montant_dossier), 0) AS mt_dossiers,
             COALESCE(SUM(mt_plaques), 0) AS mt_plaques,
             COALESCE(SUM(mt_secupose), 0) AS mt_secupose,
@@ -1769,6 +1963,7 @@ function fin_couverture(): array {
     // Date de réception : la date du bon, saisie à la main, peut être fausse.
     if (fin_bons_pret()) $defs['bons'] = ['fin_src_bons', 'date_reception'];
     if (fin_paiements_pret()) $defs['paiements'] = ['fin_src_paiements', 'date_paiement'];
+    if (fin_reimat_pret()) $defs['api_reimat'] = ['fin_src_reimat', 'date_paiement'];
     foreach ($defs as $src => [$t, $c]) {
         $l = db_fetch_one("SELECT COUNT(*) AS n, MIN($c)::date AS du, MAX($c)::date AS au FROM $t");
         $l['dernier'] = db_fetch_value("SELECT MAX(cree_le) FROM fin_imports WHERE source = ?", [$src]);
@@ -1848,6 +2043,8 @@ function fin_dossier_detail(string $cle): ?array {
                         FROM fin_trop_percu t LEFT JOIN users u ON u.id = t.decide_par WHERE t.cle = ?", [$cle]) : null;
     if (fin_paiements_pret()) $d['sources']['paiements'] = db_fetch_all(
         "SELECT * FROM fin_src_paiements WHERE $chn = ? OR ($seul_vin) ORDER BY date_paiement DESC", array_merge([$ch], $p_vin));
+    if (fin_reimat_pret() && ($d['canal'] ?? '') === 'REIMMAT') $d['sources']['api_reimat'] = db_fetch_all(
+        "SELECT r.*, (r.num_chrono = ?) AS retenu FROM fin_src_reimat r WHERE r.vin = ? ORDER BY r.date_paiement DESC", [$d['chrono_reimmat'] ?? '', $vin]);
     return $d;
 }
 
@@ -2107,7 +2304,7 @@ function fin_export_colonnes(): array {
         ]],
         ['Dossier reçu', [
             ['Date de création', $si('est_recu', 'date_reception'), 'date', 12],
-            ['Chrono (N° NSIIV si Reimmat)', fn($d) => $d['est_recu'] ? ($d['chrono'] ?: $d['nsiiv']) : null, 'txt', 18],
+            ['Chrono (N° NSIIV si Reimmat sans chrono)', fn($d) => $d['est_recu'] ? fin_chrono_affiche($d) : null, 'txt', 18],
             ['N° NSIIV', $si('est_recu', 'nsiiv'), 'txt', 16],
             ['VIN', $si('est_recu', 'vin'), 'txt', 20],
             ['Genre', fn($d) => $d['est_recu'] ? fin_categorie_libelle($d['genre']) : null, 'txt', 14],
@@ -2161,11 +2358,21 @@ function fin_export_colonnes(): array {
 // qu'une ligne par dossier), sont affichés une seule fois, figés à gauche
 // avec le type d'enrôlement et le type de dossier (4e élément du groupe à
 // true). L'export garde la disposition du fichier.
+// Dossier sans chrono (ni CIL, ni Reimmat).
+function fin_sans_chrono_sql(): string {
+    return fin_reimat_pret() ? '(chrono IS NULL AND chrono_reimmat IS NULL)' : 'chrono IS NULL';
+}
+
+// Chrono affiché : chrono CIL, sinon chrono Reimmat (API Reimmat), sinon NSIIV.
+function fin_chrono_affiche(array $d): ?string {
+    return ($d['chrono'] ?? null) ?: (($d['chrono_reimmat'] ?? null) ?: ($d['nsiiv'] ?? null));
+}
+
 function fin_tableau_colonnes_ecran(): array {
     $ident = ['Chrono', 'VIN', 'VIN réconcilié', 'Immatriculation'];
     $groupes = [['Dossier', [
-        // Reimmat : pas de chrono CIL, le numéro NSIIV en tient lieu.
-        ['Chrono', fn($d) => $d['chrono'] ?: $d['nsiiv'], 'txt', 18],
+        // Reimmat : chrono de l'API Reimmat, sinon le numéro NSIIV.
+        ['Chrono', fn($d) => fin_chrono_affiche($d), 'txt', 18],
         ['VIN', 'vin', 'txt', 20],
         ['Immatriculation', 'immat', 'txt', 12],
     ], false, true]];
@@ -2196,8 +2403,8 @@ function fin_tableau_colonnes(): array {
             ['Date de création', $si('est_recu', 'date_reception'), 'date', 12],
             ["Date d'immatriculation", fn($d) => $d['est_recu'] ? ($d['date_immatriculation'] ?? null) : null, 'date', 12],
             ['Immatriculation', $si('est_recu', 'immat'), 'txt', 12],
-            // Reimmat : pas de chrono CIL, le numéro NSIIV en tient lieu.
-            ['Chrono', fn($d) => $d['est_recu'] ? ($d['chrono'] ?: $d['nsiiv']) : null, 'txt', 18],
+            // Reimmat : chrono de l'API Reimmat, sinon le numéro NSIIV.
+            ['Chrono', fn($d) => $d['est_recu'] ? fin_chrono_affiche($d) : null, 'txt', 18],
             ['VIN', $si('est_recu', 'vin'), 'txt', 20],
             ['Genre', $cat('est_recu'), 'txt', 14],
             ['Client', $si('est_recu', 'client'), 'txt', 30],

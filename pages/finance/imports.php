@@ -78,6 +78,7 @@ $journal = $pret ? db_fetch_all(
     "SELECT i.*, CONCAT(u.prenom, ' ', u.nom) AS par FROM fin_imports i
      LEFT JOIN users u ON u.id = i.importe_par ORDER BY i.id DESC LIMIT 40") : [];
 $couverture = $pret ? fin_couverture() : [];
+$reimat = $pret && fin_reimat_pret() ? fin_reimat_avancement() : null;
 $derniere   = $pret ? fin_derniere_sync() : null;
 $max_paiement = $pret ? db_fetch_value("SELECT MAX(date_paiement) FROM fin_src_cil") : null;
 
@@ -169,6 +170,12 @@ include __DIR__ . '/../../templates/header.php';
     <?php endforeach; ?>
     </tbody>
   </table>
+  <?php if ($reimat && $reimat['dossiers']): ?>
+  <p class="aide" style="margin:10px 0 0">Chronos Reimmat (API Reimmat, qui ne connaît que les paiements depuis novembre 2026 ; dossiers reçus depuis le <?= h(fmt_date(FIN_REIMAT_DEPUIS)) ?> interrogés) :
+    <strong><?= number_format((int)$reimat['avec_chrono'], 0, ',', ' ') ?></strong> dossier(s) Reimmat sur <?= number_format((int)$reimat['dossiers'], 0, ',', ' ') ?> ont leur chrono ;
+    <?= number_format((int)$reimat['interroges_sans'], 0, ',', ' ') ?> interrogés sans chrono retenu ;
+    <?= $reimat['restants'] ? number_format($reimat['restants'], 0, ',', ' ') . ' VIN restent à interroger, par lots de ' . number_format(FIN_REIMAT_PAR_PASSAGE, 0, ',', ' ') . ' à chaque passage de la tâche planifiée.' : 'tous les VIN ont été interrogés.' ?></p>
+  <?php endif; ?>
 </div>
 
 <div class="fin-card">

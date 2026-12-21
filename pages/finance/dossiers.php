@@ -69,6 +69,23 @@ if (is_ajax() && $_SERVER['REQUEST_METHOD'] === 'POST') {
         json_response(true, 'Dossier actualisé depuis l\'API CIL.', $nouv);
     }
 
+    if ($action === 'actualiser_reimat') {
+        if (!$peut_importer) json_response(false, 'Action réservée.');
+        $d = fin_dossier_detail((string)($_POST['cle'] ?? ''));
+        if (!$d || ($d['canal'] ?? '') !== 'REIMMAT' || !$d['vin']) json_response(false, 'Ce dossier n\'est pas un dossier Reimmat avec un VIN.');
+        if (!fin_reimat_pret()) json_response(false, 'La migration sql/migration_finance_09_reimmat_chrono.sql n\'est pas passée.');
+        try {
+            $r = fin_reimat_par_vin($d['vin']);
+        } catch (Throwable $e) {
+            json_response(false, $e->getMessage());
+        }
+        audit_log((int)$user['id'], 'UPDATE', 'finance_dossiers', null, 'Dossier actualisé depuis l\'API Reimmat : ' . $d['vin']);
+        $nouv = fin_dossier_detail((string)$_POST['cle']);
+        json_response(true, !$r ? 'Aucun dossier Reimmat payé pour ce VIN.'
+            : ($nouv['chrono_reimmat'] ?? null ? 'Chrono Reimmat : ' . $nouv['chrono_reimmat'] . '.'
+                : 'Paiement ' . $r['chrono'] . ' trouvé, mais postérieur à la réception de ce dossier : il concerne une autre demande.'), $nouv);
+    }
+
     // Paiements CIL récents, en secours de la tâche planifiée : seulement si
     // la dernière synchronisation date de plus de FIN_SYNC_AUTO_HEURES heures.
     if ($action === 'sync_auto') {
@@ -107,7 +124,7 @@ $f = [
 // ancien. De même la liste des dossiers sans chrono, à traiter quelle que
 // soit leur date (bons pas encore ouverts…). La période reste dans le
 // formulaire et les liens : retirer le filtre la retrouve.
-// Recherche, « Sans chrono CIL » et trop-perçu (alarme) : toutes dates.
+// Recherche, « Sans chrono » et trop-perçu (alarme) : toutes dates.
 $toutes_dates = $f['q'] !== '' || in_array($f['anomalie'], ['sans_chrono', 'a_trop_percu'], true);
 $f_sql = $toutes_dates ? ['du' => '', 'au' => ''] + $f : $f;
 // Onglets : « Synthèse » (étapes, montants, exceptions) et « Tableau de bord »
@@ -143,15 +160,15 @@ $total = 0;
 if ($pret) {
     [$where, $params] = fin_filtres_sql($f_sql);
     $kpi   = fin_kpis($where, $params);
-    // Carte « Sans chrono CIL » : comptée comme sa liste, toutes dates.
+    // Carte « Sans chrono » : comptée comme sa liste, toutes dates.
     [$w_sc, $p_sc] = fin_filtres_sql(['du' => '', 'au' => ''] + $f);
-    $kpi['n_sans_chrono'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND chrono IS NULL", $p_sc);
+    $kpi['n_sans_chrono'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND " . fin_sans_chrono_sql(), $p_sc);
     // Carte « Trop-perçu à traiter » : alarme, toutes dates comme sa liste.
     if (isset(fin_anomalies()['a_trop_percu']))
         $kpi['a_trop_percu'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND a_trop_percu", $p_sc);
     $total = (int)($kpi['total'] ?? 0);
     $lignes = db_fetch_all(
-        "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
+        "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, " . (fin_reimat_pret() ? 'chrono_reimmat, date_paiement_reimmat, ' : '') . "nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
                 montant_dossier, montant_attendu, montant_reconcilie, code_rec, ecart, etape, paye_par_bon,
                 " . (fin_paiements_pret() ? 'montant_caisse, montant_paye, reste_a_payer, ' : '') . implode(', ', array_keys(fin_anomalies()))) . "
          FROM fin_dossiers WHERE $where
@@ -261,11 +278,11 @@ include __DIR__ . '/../../templates/header.php';
 /* Identité du dossier figée à gauche : largeurs fixes pour les décalages. */
 .fin-tdb .fige{position:sticky;z-index:1;background:white}
 .fin-tdb thead .fige{z-index:3}
-.fin-tdb .fige-1{left:0;min-width:118px;max-width:118px}
-.fin-tdb .fige-2{left:118px;min-width:168px;max-width:168px}
-.fin-tdb .fige-3{left:286px;min-width:112px;max-width:112px}
-.fin-tdb .fige-4{left:398px;min-width:124px;max-width:124px}
-.fin-tdb .fige-5{left:522px;min-width:108px;max-width:108px;border-right:2px solid #94a3b8;box-shadow:4px 0 6px -4px rgba(6,3,58,.25)}
+.fin-tdb .fige-1{left:0;min-width:140px;max-width:140px}   /* chrono Reimmat : 16 caractères */
+.fin-tdb .fige-2{left:140px;min-width:168px;max-width:168px}
+.fin-tdb .fige-3{left:308px;min-width:112px;max-width:112px}
+.fin-tdb .fige-4{left:420px;min-width:124px;max-width:124px}
+.fin-tdb .fige-5{left:544px;min-width:108px;max-width:108px;border-right:2px solid #94a3b8;box-shadow:4px 0 6px -4px rgba(6,3,58,.25)}
 .fin-tdb th.fige-g{left:0;border-right:2px solid #94a3b8}
 .fin-tdb td.fige{overflow:hidden;text-overflow:ellipsis}
 @media(max-width:900px){.fin-flux{grid-template-columns:repeat(2,1fr)}.fin-etape:nth-child(odd){border-left:none}.fin-etape:nth-child(n+3){border-top:1px solid var(--border)}.fin-timeline,.fin-kv{grid-template-columns:repeat(2,1fr)}}
@@ -316,7 +333,7 @@ include __DIR__ . '/../../templates/header.php';
       <option value="toutes" <?= $f['anomalie'] === 'toutes' ? 'selected' : '' ?>>Toutes les exceptions</option>
       <?php foreach (fin_anomalies() as $k => $l): ?><option value="<?= $k ?>" <?= $f['anomalie'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
       <option value="bon" <?= $f['anomalie'] === 'bon' ? 'selected' : '' ?>>Payés par bon</option>
-      <option value="sans_chrono" <?= $f['anomalie'] === 'sans_chrono' ? 'selected' : '' ?>>Sans chrono CIL</option>
+      <option value="sans_chrono" <?= $f['anomalie'] === 'sans_chrono' ? 'selected' : '' ?>>Sans chrono</option>
     </select></div>
   <?php if (fin_paiements_pret()): ?>
   <div class="fin-fg"><label for="f-caisse">Caisse</label>
@@ -388,7 +405,7 @@ include __DIR__ . '/../../templates/header.php';
   </a>
   <a class="fin-alerte info <?= $f['anomalie'] === 'sans_chrono' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'sans_chrono' ? '' : 'sans_chrono', 'page' => ''])) ?>">
     <div class="v"><?= fin_fcfa($kpi['n_sans_chrono'] ?? 0) ?></div>
-    <div class="l">Sans chrono CIL, toutes dates (Reimmat : NSIIV)</div>
+    <div class="l">Sans chrono, toutes dates (Reimmat sans chrono : NSIIV)</div>
   </a>
 </div>
 
@@ -460,7 +477,7 @@ include __DIR__ . '/../../templates/header.php';
   <table class="fin-table">
     <thead><tr>
       <th>Dossier</th><th>Canal / type</th><th>Genre</th>
-      <th>Payé CIL</th><th>Reçu</th><th>Posé</th>
+      <th>Payé</th><th>Reçu</th><th>Posé</th>
       <th style="text-align:right">Attendu</th><th style="text-align:right">Réconcilié</th><th style="text-align:right">Écart</th>
       <th>Statut</th>
     </tr></thead>
@@ -471,10 +488,10 @@ include __DIR__ . '/../../templates/header.php';
     <?php foreach ($lignes as $l): ?>
       <tr class="clic" data-cle="<?= h($l['cle']) ?>" tabindex="0">
         <td><div class="fin-mono"><?= h($l['vin'] ?? '—') ?></div>
-            <div class="fin-sub fin-mono"><?= h(implode(' · ', array_filter([$l['chrono'], $l['nsiiv'], $l['immat']]))) ?></div></td>
+            <div class="fin-sub fin-mono"><?= h(implode(' · ', array_filter([$l['chrono'], $l['chrono_reimmat'] ?? null, $l['nsiiv'], $l['immat']]))) ?></div></td>
         <td><?= h(FIN_CANAUX[$l['canal']] ?? '—') ?><div class="fin-sub"><?= h($l['type_dossier'] ?? '') ?></div></td>
         <td><?= h(fin_categorie_libelle($l['genre']) ?? '—') ?></td>
-        <td><?= fmt_date($l['date_paiement']) ?></td>
+        <td><?= fmt_date($l['date_paiement'] ?? $l['date_paiement_reimmat'] ?? null) ?></td>
         <td><?= fmt_date($l['date_reception']) ?></td>
         <td><?= fmt_date($l['date_pose']) ?></td>
         <td style="text-align:right"><?= fin_fcfa($l['montant_attendu']) ?></td>
@@ -568,11 +585,17 @@ function finOuvrir(cle) {
 }
 
 function finRendre(d) {
-  // Un dossier = une demande : identifié par son chrono (sinon NSIIV, sinon VIN).
-  document.getElementById('fin-modal-titre').textContent = d.chrono ? 'Chrono ' + d.chrono : (d.nsiiv ? 'NSIIV ' + d.nsiiv : 'VIN ' + (d.vin || ''));
-  document.getElementById('fin-modal-ids').textContent = [d.vin && 'VIN ' + d.vin, d.chrono && d.nsiiv && 'NSIIV ' + d.nsiiv, d.immat && 'Immat. ' + d.immat].filter(Boolean).join(' · ');
+  // Un dossier = une demande : identifié par son chrono (CIL, sinon Reimmat),
+  // sinon NSIIV, sinon VIN.
+  const chrono = d.chrono || d.chrono_reimmat;
+  document.getElementById('fin-modal-titre').textContent = chrono ? 'Chrono ' + chrono : (d.nsiiv ? 'NSIIV ' + d.nsiiv : 'VIN ' + (d.vin || ''));
+  document.getElementById('fin-modal-ids').textContent = [d.vin && 'VIN ' + d.vin, chrono && d.nsiiv && 'NSIIV ' + d.nsiiv, d.immat && 'Immat. ' + d.immat].filter(Boolean).join(' · ');
+  // Reimmat : paiement connu par l'API Reimmat (pas de dossier CIL).
+  const reimat = d.canal === 'REIMMAT' && 'chrono_reimmat' in d;
   const etapes = [
-    ['Payé chez CIL', d.date_paiement, d.date_ouverture ? 'ouvert le ' + finDate(d.date_ouverture) : ''],
+    reimat ? ['Payé (Reimmat)', d.chrono_reimmat ? (d.date_paiement_reimmat || true) : null,
+              d.chrono_reimmat ? 'Chrono ' + d.chrono_reimmat : 'Non trouvé dans l’API Reimmat']
+           : ['Payé chez CIL', d.date_paiement, d.date_ouverture ? 'ouvert le ' + finDate(d.date_ouverture) : ''],
     ['Reçu chez EMUCI', d.date_reception, d.statut_brique || ''],
     ['Réconcilié', d.est_reconcilie ? (d.date_reconciliation || true) : null, d.code_rec ? 'Code ' + d.code_rec : (d.paye_par_bon ? 'Payé par bon' : '')],
     ['Posé', d.date_pose, [d.plaque_avant && 'Avant ' + d.plaque_avant, d.plaque_arriere && 'Arrière ' + d.plaque_arriere].filter(Boolean).join(' · ')],
@@ -630,6 +653,9 @@ function finRendre(d) {
   if (FIN_PEUT_IMPORTER && d.chrono && d.canal === 'CIL') {
     html += `<div style="margin-top:14px"><button type="button" class="btn btn-secondary btn-sm" id="fin-btn-cil">Actualiser depuis l'API CIL</button></div>`;
   }
+  if (FIN_PEUT_IMPORTER && d.vin && d.canal === 'REIMMAT' && 'chrono_reimmat' in d) {
+    html += `<div style="margin-top:14px"><button type="button" class="btn btn-secondary btn-sm" id="fin-btn-reimat">Actualiser depuis l'API Reimmat</button></div>`;
+  }
   html += '<div class="fin-ttl" style="margin-top:18px">Lignes des sources</div>';
   const cache = ['cree_le', 'maj_le'];
   Object.entries(d.sources || {}).forEach(([src, rows]) => {
@@ -647,6 +673,14 @@ function finRendre(d) {
              commentaire: document.getElementById('fin-tp-com').value}).then(r => {
       tp.disabled = false;
       if (!r.success) { toast(finEsc(r.message), 'danger'); return; }
+      toast(finEsc(r.message)); finRendre(r.data);
+    });
+  });
+  const br = document.getElementById('fin-btn-reimat');
+  if (br) br.addEventListener('click', () => {
+    br.disabled = true; br.textContent = 'Interrogation de l’API Reimmat…';
+    finPost({action: 'actualiser_reimat', cle: d.cle}).then(r => {
+      if (!r.success) { toast(finEsc(r.message), 'danger'); br.disabled = false; br.textContent = "Actualiser depuis l'API Reimmat"; return; }
       toast(finEsc(r.message)); finRendre(r.data);
     });
   });
