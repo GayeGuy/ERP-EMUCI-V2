@@ -59,8 +59,8 @@ CREATE TABLE IF NOT EXISTS fin_src_brique (
     cree_le         timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     maj_le          timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_fin_src_brique_vin ON fin_src_brique (vin);
-CREATE INDEX IF NOT EXISTS idx_fin_src_brique_chrono ON fin_src_brique (chrono);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_src_brique_vin ON fin_src_brique (vin);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_src_brique_chrono ON fin_src_brique (chrono);
 
 CREATE TABLE IF NOT EXISTS fin_src_cgi (
     nsiiv           varchar(20)  PRIMARY KEY,
@@ -113,8 +113,8 @@ CREATE TABLE IF NOT EXISTS fin_src_x3 (
     cree_le            timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     maj_le             timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_fin_src_x3_vin ON fin_src_x3 (vin);
-CREATE INDEX IF NOT EXISTS idx_fin_src_x3_chrono ON fin_src_x3 (chrono);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_src_x3_vin ON fin_src_x3 (vin);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_src_x3_chrono ON fin_src_x3 (chrono);
 
 CREATE TABLE IF NOT EXISTS fin_src_caisse (
     id_caisse         bigint       PRIMARY KEY,
@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS fin_src_pose (
     cree_le           timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     maj_le            timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_fin_src_pose_vin ON fin_src_pose (vin);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_src_pose_vin ON fin_src_pose (vin);
 
 -- Montant attendu par genre de véhicule (TTC). Vide = montant de l'API CIL.
 CREATE TABLE IF NOT EXISTS fin_tarifs (
@@ -239,12 +239,12 @@ CREATE TABLE IF NOT EXISTS fin_dossiers (
 );
 -- Ajoutée après la première écriture du module : bases déjà migrées.
 ALTER TABLE fin_dossiers ADD COLUMN IF NOT EXISTS date_installation timestamp;
-CREATE INDEX IF NOT EXISTS idx_fin_dossiers_date_ref ON fin_dossiers (date_ref);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_dossiers_date_ref ON fin_dossiers (date_ref);
 CREATE INDEX IF NOT EXISTS idx_fin_dossiers_etape ON fin_dossiers (etape);
-CREATE INDEX IF NOT EXISTS idx_fin_dossiers_vin ON fin_dossiers (vin);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_dossiers_vin ON fin_dossiers (vin);
 CREATE INDEX IF NOT EXISTS idx_fin_dossiers_chrono ON fin_dossiers (chrono);
-CREATE INDEX IF NOT EXISTS idx_fin_dossiers_nsiiv ON fin_dossiers (nsiiv);
-CREATE INDEX IF NOT EXISTS idx_fin_dossiers_immat ON fin_dossiers (immat);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_dossiers_nsiiv ON fin_dossiers (nsiiv);
+-- (retiré par migration_finance_07) CREATE INDEX IF NOT EXISTS idx_fin_dossiers_immat ON fin_dossiers (immat);
 
 -- ── Droits : module finance_dossiers
 --    lecture = écran de suivi ; création = imports et synchronisation API ;
