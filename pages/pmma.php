@@ -588,7 +588,7 @@ if (isset($_GET['export'])) {
         // Feuille 1 : Consommation détail
         $sh1 = $spreadsheet->getActiveSheet();
         $sh1->setTitle('Consommation');
-        $headers1 = ['Date', 'Site', 'Type PMMA', 'Utilisés', 'Endommagés', 'Total sorti', 'Stock restant'];
+        $headers1 = ['Date', 'Site', 'Type PMMA', 'Utilisés', 'Endommagés', 'Non conformes', 'Total sorti', 'Stock restant'];
         foreach ($headers1 as $i => $h) {
             $col = chr(65 + $i);
             $sh1->setCellValue("{$col}1", $h);
@@ -605,20 +605,22 @@ if (isset($_GET['export'])) {
             $sh1->setCellValue("C$row", $c['type_pmma'] ?: 'Standard');
             $sh1->setCellValue("D$row", (int)$c['utilises']);
             $sh1->setCellValue("E$row", (int)$c['endommages']);
-            $sh1->setCellValue("F$row", (int)$c['total_sortis']);
-            $sh1->setCellValue("G$row", $stock_map[$c['site_id'] . '_' . ($c['type_pmma'] ?: 'Standard')] ?? '');
+            $sh1->setCellValue("F$row", (int)$c['non_conformes']);
+            $sh1->setCellValue("G$row", (int)$c['total_sortis']);
+            $sh1->setCellValue("H$row", $stock_map[$c['site_id'] . '_' . ($c['type_pmma'] ?: 'Standard')] ?? '');
             $row++;
         }
         // Ligne total
         $sh1->setCellValue("A$row", 'TOTAL');
         $sh1->setCellValue("D$row", $grand_total['utilises']);
         $sh1->setCellValue("E$row", $grand_total['endommages']);
-        $sh1->setCellValue("F$row", $grand_total['total']);
-        $sh1->getStyle("A$row:F$row")->applyFromArray([
+        $sh1->setCellValue("F$row", $grand_total['non_conformes']);
+        $sh1->setCellValue("G$row", $grand_total['total']);
+        $sh1->getStyle("A$row:H$row")->applyFromArray([
             'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
             'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => '1B75BC']],
         ]);
-        foreach (range('A', 'G') as $col) $sh1->getColumnDimension($col)->setAutoSize(true);
+        foreach (range('A', 'H') as $col) $sh1->getColumnDimension($col)->setAutoSize(true);
 
         // Feuille 2 : Stock actuel
         $spreadsheet->createSheet();
@@ -672,6 +674,7 @@ if (isset($_GET['export'])) {
                 <td>' . h($c['type_pmma'] ?: 'Standard') . '</td>
                 <td style="text-align:center">' . (int)$c['utilises'] . '</td>
                 <td style="text-align:center;color:' . $endomm_color . '">' . (int)$c['endommages'] . '</td>
+                <td style="text-align:center;color:' . ($c['non_conformes'] > 0 ? '#7c3aed' : '#64748b') . '">' . (int)$c['non_conformes'] . '</td>
                 <td style="text-align:center;font-weight:700">' . (int)$c['total_sortis'] . '</td>
                 <td style="text-align:center;font-weight:700;color:' . $rest_color . '">' . $restant_pdf . '</td>
             </tr>';
@@ -695,12 +698,13 @@ if (isset($_GET['export'])) {
         </tr></table>
         <div class="sub">Période : ' . h($f_from) . ' → ' . h($f_to) . ' &nbsp;|&nbsp; Site : ' . h($site_label) . ' &nbsp;|&nbsp; Format : ' . h($type_label) . ' &nbsp;|&nbsp; Généré le ' . date('d/m/Y H:i') . '</div>
         <table><thead><tr>
-            <th>Date</th><th>Site</th><th>Type PMMA</th><th>Utilisés</th><th>Endommagés</th><th>Total sorti</th><th>Stock restant</th>
+            <th>Date</th><th>Site</th><th>Type PMMA</th><th>Utilisés</th><th>Endommagés</th><th>Non conformes</th><th>Total sorti</th><th>Stock restant</th>
         </tr></thead><tbody>
         ' . $rows_html . '
         <tr class="total-row"><td colspan="3">TOTAL PÉRIODE</td>
             <td>' . $grand_total['utilises'] . '</td>
             <td>' . $grand_total['endommages'] . '</td>
+            <td>' . $grand_total['non_conformes'] . '</td>
             <td>' . $grand_total['total'] . '</td>
             <td></td>
         </tr></tbody></table></body></html>';
@@ -733,11 +737,12 @@ if (isset($_GET['export'])) {
                     'mois'       => $m,
                     'mois_label' => ($mois_fr[substr($m,5,2)] ?? substr($m,5,2)) . ' ' . substr($m,0,4),
                     'type_pmma'  => $type,
-                    'utilises'   => 0, 'endommages' => 0, 'total' => 0,
+                    'utilises'   => 0, 'endommages' => 0, 'non_conformes' => 0, 'total' => 0,
                 ];
             }
             $par_mois[$key]['utilises']   += (int)$c['utilises'];
             $par_mois[$key]['endommages'] += (int)$c['endommages'];
+            $par_mois[$key]['non_conformes'] += (int)$c['non_conformes'];
             $par_mois[$key]['total']      += (int)$c['total_sortis'];
         }
         ksort($par_mois);
@@ -756,6 +761,7 @@ if (isset($_GET['export'])) {
                 <td>' . h($row['type_pmma']) . '</td>
                 <td style="text-align:center;font-weight:700">' . $row['utilises'] . '</td>
                 <td style="text-align:center;color:' . $ec . '">' . $row['endommages'] . '</td>
+                <td style="text-align:center;color:' . ($row['non_conformes'] > 0 ? '#7c3aed' : '#64748b') . '">' . $row['non_conformes'] . '</td>
                 <td style="text-align:center;font-weight:800;color:#06033A">' . $row['total'] . '</td>
                 <td style="text-align:center;font-weight:700;color:' . $rest_m_color . '">' . $rest_m . '</td>
             </tr>';
@@ -780,13 +786,14 @@ if (isset($_GET['export'])) {
         </tr></table>
         <div class="sub">Période : ' . h($f_from) . ' → ' . h($f_to) . ' &nbsp;|&nbsp; Site : ' . h($site_label) . ' &nbsp;|&nbsp; Format : ' . h($type_label) . ' &nbsp;|&nbsp; Généré le ' . date('d/m/Y H:i') . '</div>
         <table><thead><tr>
-            <th style="text-align:left">Mois</th><th>Type PMMA</th><th>Utilisés</th><th>Endommagés</th><th>Total sorti</th><th>Stock restant</th>
+            <th style="text-align:left">Mois</th><th>Type PMMA</th><th>Utilisés</th><th>Endommagés</th><th>Non conformes</th><th>Total sorti</th><th>Stock restant</th>
         </tr></thead><tbody>
-        ' . ($rows_html ?: '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:20px">Aucune donnée sur cette période</td></tr>') . '
+        ' . ($rows_html ?: '<tr><td colspan="7" style="text-align:center;color:#94a3b8;padding:20px">Aucune donnée sur cette période</td></tr>') . '
         <tr class="total-row">
             <td colspan="2">TOTAL PÉRIODE</td>
             <td>' . $grand_total['utilises'] . '</td>
             <td>' . $grand_total['endommages'] . '</td>
+            <td>' . $grand_total['non_conformes'] . '</td>
             <td>' . $grand_total['total'] . '</td>
             <td></td>
         </tr></tbody></table></body></html>';
@@ -857,16 +864,16 @@ include __DIR__ . '/../templates/header.php';
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap">
     <?php if (can('pmma', 'can_export')): ?>
-    <a href="?<?= http_build_query(array_merge($_GET, ['export'=>'xlsx'])) ?>"
+    <a href="?<?= h(http_build_query(array_merge($_GET, ['export'=>'xlsx']))) ?>" data-pmma-export="xlsx"
        class="btn btn-secondary" style="font-size:13px;display:flex;align-items:center;gap:6px">
       <i class="ph-duotone ph-microsoft-excel-logo" style="font-size:16px"></i> Excel
     </a>
-    <a href="?<?= http_build_query(array_merge($_GET, ['export'=>'pdf'])) ?>"
+    <a href="?<?= h(http_build_query(array_merge($_GET, ['export'=>'pdf']))) ?>" data-pmma-export="pdf"
        class="btn btn-secondary" style="font-size:13px;display:flex;align-items:center;gap:6px"
        title="Détail jour par jour">
       <i class="ph-duotone ph-file-pdf" style="font-size:16px"></i> PDF Détail
     </a>
-    <a href="?<?= http_build_query(array_merge($_GET, ['export'=>'pdf_mensuel'])) ?>"
+    <a href="?<?= h(http_build_query(array_merge($_GET, ['export'=>'pdf_mensuel']))) ?>" data-pmma-export="pdf_mensuel"
        class="btn btn-secondary" style="font-size:13px;display:flex;align-items:center;gap:6px"
        title="Synthèse groupée par mois">
       <i class="ph-duotone ph-calendar-blank" style="font-size:16px"></i> PDF Mensuel
@@ -1509,6 +1516,15 @@ function ap(d){
 // ── Filtres sans rechargement de page (meme pattern que equipements.php et
 // pages/operations/bobines.php : fetch + DOMParser remplace les zones).
 let pmmaEnVol = null;
+// Les boutons d'export sont hors des zones remplacées : sans cette mise à
+// jour, ils gardaient les filtres du chargement de la page.
+function pmmaMajExports(url){
+  const q = new URL(url, location.href).searchParams;
+  document.querySelectorAll('[data-pmma-export]').forEach(a => {
+    q.set('export', a.dataset.pmmaExport);
+    a.href = '?' + q.toString();
+  });
+}
 function pmmaCharger(url){
   if(!window.fetch || !window.DOMParser){ location.href = url; return; }
   if(pmmaEnVol) try{ pmmaEnVol.abort(); }catch(e){}
@@ -1528,6 +1544,7 @@ function pmmaCharger(url){
       const ongletActif = document.getElementById('tabPanelConso').classList.contains('active') ? 'conso' : 'stock';
       document.getElementById('pmmaKpis').dataset.active = ongletActif;
       history.pushState({pmma:1}, '', url);
+      pmmaMajExports(url);
       pmmaEnVol = null;
     })
     .catch(e => {
