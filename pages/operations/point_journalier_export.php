@@ -3,7 +3,7 @@
 //  pages/operations/point_journalier_export.php
 //  Export Excel des points journaliers : un tableau par site
 //  (VP, Camions, Semi-rem., Motos, Engins, Plaques, Duplicatas,
-//  Observations) avec la ligne TOTAL, sur une date ou une période.
+//  PMMA utilisés, endommagements, Observations) avec la ligne TOTAL, sur une date ou une période.
 //  Période : jour, semaine (lundi → dimanche), mois, année ou dates
 //  libres. Le détail suit la période : par jour (semaine), par semaine
 //  et par jour (mois), par mois (année). Pour un seul site, chaque
@@ -97,6 +97,7 @@ $points = db_fetch_all(
             " . ($dup_ok  ? "p.total_engins_duplicata"  : "0") . " AS duplicatas,
             " . ($post_ok ? "p.total_engins_postimmat"  : "0") . " AS postimmat,
             " . ($sp_ok   ? "p.sans_production, p.motif_sans_production" : "0 AS sans_production, NULL AS motif_sans_production") . ",
+            (SELECT COALESCE(SUM(pu.utilises),0) FROM op_pmma_utilises pu WHERE pu.point_id = p.id) AS pmma_util,
             (SELECT COALESCE(SUM(fu.films_endommages),0) FROM op_films_utilises fu WHERE fu.point_id = p.id) AS films_end,
             (SELECT COALESCE(SUM(pu.endommages),0) FROM op_pmma_utilises pu WHERE pu.point_id = p.id) AS pmma_end,
             COALESCE(p.rivets_endommages,0) AS rivets_end,
@@ -158,7 +159,7 @@ function pje_observation(array $p): string {
 
 // ── Agrégation par site (et par jour)
 $cles = ['nb_vp', 'nb_camion', 'nb_semi', 'nb_moto', 'total_engins', 'total_plaques', 'duplicatas', 'postimmat',
-         'films_end', 'pmma_end', 'rivets_end'];
+         'pmma_util', 'films_end', 'pmma_end', 'rivets_end'];
 $vide = array_fill_keys($cles, 0);
 
 function pje_cumuler(array &$ligne, array $p, array $cles): void {
@@ -238,7 +239,7 @@ $blanc  = 'FFFFFF';
 $colonnes = ['Site' => null, 'VP' => 'nb_vp', 'Camions' => 'nb_camion', 'Semi-rem.' => 'nb_semi',
              'Motos' => 'nb_moto',
              'Duplicatas' => 'duplicatas', 'Post-Immat' => 'postimmat', 'Engins' => 'total_engins',
-             'Plaques' => 'total_plaques',
+             'Plaques' => 'total_plaques', 'PMMA utilisés' => 'pmma_util',
              'Films endom.' => 'films_end', 'PMMA endom.' => 'pmma_end', 'Rivets endom.' => 'rivets_end',
              'Observations' => 'obs'];
 
