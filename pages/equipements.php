@@ -1164,14 +1164,14 @@ include __DIR__ . '/../templates/header.php';
   document.addEventListener('DOMContentLoaded', ajuster);
 })();
 </script>
-    <table data-paginer="25">
+    <table data-paginer="25" class="cartes-tel">
       <thead><tr>
-        <th>N° interne</th><th>Marque</th><th>Modèle</th><th>N° série fabricant</th><th>Site</th>
+        <th data-carte="titre">N° interne</th><th>Marque</th><th>Modèle</th><th>N° série fabricant</th><th>Site</th>
         <th style="text-align:center">État</th>
         <th style="text-align:center">Maintenance</th>
         <th style="text-align:center">Fin cycle</th>
-        <th style="text-align:center">Statut stock</th>
-        <?php if($can_update || $can_delete || $peut_cycle): ?><th class="eq-act" style="text-align:center">Actions</th><?php endif; ?>
+        <th style="text-align:center" data-carte="badge">Statut stock</th>
+        <?php if($can_update || $can_delete || $peut_cycle): ?><th class="eq-act" style="text-align:center" data-carte="actions">Actions</th><?php endif; ?>
       </tr></thead>
       <tbody>
       <?php if(empty($equipements)): ?>
