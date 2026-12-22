@@ -2368,11 +2368,11 @@ function fin_export_colonnes(): array {
 // reçu, réconcilié (ou payé par bon), posé. Reimmat, DGTTC, FDS, opération
 // spéciale : pas d'ouverture CIL, seulement reçu, réconcilié, posé. Centres
 // réglés en caisse (BKE, KGO, sans réconciliation X3) : la caisse en tient
-// lieu (encaissé, ou plus rien à payer).
+// lieu (encaissé, ou soldé à FIN_TOLERANCE_ECART près, comme « Payé en caisse »).
 function fin_complet_sql(): string {
     $sans_rec = implode(', ', array_map(fn($c) => get_db()->quote($c), FIN_CENTRES_SANS_RECONCILIATION));
     $caisse = "substring(chrono FROM '^[A-Z]{3}') IN ($sans_rec)"
-            . (fin_paiements_pret() ? " AND reste_a_payer = 0" : " AND false");
+            . (fin_paiements_pret() ? " AND reste_a_payer <= " . (int)FIN_TOLERANCE_ECART : " AND false");
     return "(est_recu AND est_pose AND (canal IS DISTINCT FROM 'CIL' OR est_ouvert)
              AND (est_reconcilie OR paye_par_bon OR ($caisse)))";
 }
