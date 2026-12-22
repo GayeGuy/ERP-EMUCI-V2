@@ -296,8 +296,11 @@ function _groupes_def(): array {
             'description' => 'Suivi des dossiers, de l\'ouverture CIL à la pose des plaques',
             'couleur'     => '#047857',
             'gradient'    => 'linear-gradient(135deg, #047857 0%, #10B981 100%)',
-            'first_page'  => 'pages/finance/dossiers.php',
+            'first_page'  => 'pages/finance/synthese.php',
             'nav' => [
+                ['label'=>'Synthèse',               'icon'=>'ph-chart-bar',
+                 'url'=>'pages/finance/synthese.php','active_keys'=>['finance_synthese'],
+                 'perm'=>['finance_dossiers','can_read']],
                 ['label'=>'Suivi des dossiers',     'icon'=>'ph-files',
                  'url'=>'pages/finance/dossiers.php','active_keys'=>['finance_dossiers'],
                  'perm'=>['finance_dossiers','can_read']],

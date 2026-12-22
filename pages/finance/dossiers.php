@@ -1,6 +1,10 @@
 <?php
 // ============================================================
 //  pages/finance/dossiers.php — Finance : suivi des dossiers
+//  Deux pages du menu Finance : « Synthèse » (pages/finance/synthese.php,
+//  qui inclut ce fichier : étapes, montants, exceptions) et « Suivi des
+//  dossiers » (ce fichier : les dossiers présentés comme le tableau de bord
+//  de la Finance). Mêmes filtres.
 //  De l'ouverture du dossier chez CIL à la pose de ses plaques : étapes,
 //  montants, délais, exceptions, et fiche détaillée de chaque dossier.
 //  Données : includes/finance_dossiers.php (sql/migration_finance_01_dossiers.sql).
@@ -16,8 +20,10 @@ require_auth();
 $user = current_user();
 require_permission('finance_dossiers', 'can_read');
 $_SESSION['groupe_actif'] = 'FINANCE';
-$page_title  = 'Suivi des dossiers';
-$active_page = 'finance_dossiers';
+$vue = empty($fin_synthese) ? 'tableau' : 'synthese';
+$page_title  = $vue === 'synthese' ? 'Synthèse' : 'Suivi des dossiers';
+$active_page = $vue === 'synthese' ? 'finance_synthese' : 'finance_dossiers';
+$fin_script  = $vue === 'synthese' ? 'synthese.php' : 'dossiers.php';
 
 $pret          = fin_module_pret();
 $peut_importer = can('finance_dossiers', 'can_create');
@@ -127,9 +133,6 @@ $f = [
 // Recherche, « Sans chrono » et trop-perçu (alarme) : toutes dates.
 $toutes_dates = $f['q'] !== '' || in_array($f['anomalie'], ['sans_chrono', 'a_trop_percu'], true);
 $f_sql = $toutes_dates ? ['du' => '', 'au' => ''] + $f : $f;
-// Onglets : « Synthèse » (étapes, montants, exceptions) et « Tableau de bord »
-// (les dossiers présentés comme le tableau de bord de la Finance). Mêmes filtres.
-$vue = ($_GET['vue'] ?? '') === 'tableau' ? 'tableau' : 'synthese';
 
 // ── Export Excel des dossiers filtrés, au format du tableau de bord finance
 if (($_GET['export'] ?? '') === 'xlsx') {
@@ -172,12 +175,11 @@ if ($pret) {
          ORDER BY " . fin_periode_sql($f['periode']) . " DESC NULLS LAST, cle LIMIT $par_page OFFSET " . (($page - 1) * $par_page), $params);
     $genres = FIN_CATEGORIES;
 }
-$f_vue = $f + ['vue' => $vue === 'tableau' ? 'tableau' : ''];
-$qs = array_filter($f_vue, fn($v) => $v !== '');
-$base_url = 'dossiers.php?' . http_build_query($qs);
-$lien = fn(array $sup) => 'dossiers.php?' . http_build_query(array_filter(array_merge($f_vue, $sup), fn($v) => $v !== ''));
-// Cartes de la Synthèse : ouvrent le Tableau de bord sur les dossiers concernés.
-$lien_tdb = fn(array $sup) => $lien(['vue' => 'tableau', 'page' => ''] + $sup);
+$qs = array_filter($f, fn($v) => $v !== '');
+$base_url = $fin_script . '?' . http_build_query($qs);
+$lien = fn(array $sup) => $fin_script . '?' . http_build_query(array_filter(array_merge($f, $sup), fn($v) => $v !== ''));
+// Cartes de la Synthèse : ouvrent le suivi des dossiers filtré sur les dossiers concernés.
+$lien_tdb = fn(array $sup) => 'dossiers.php?' . http_build_query(array_filter(array_merge($f, ['page' => ''], $sup), fn($v) => $v !== ''));
 
 function fin_fcfa($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 0, ',', ' '); }
 function fin_jours($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 1, ',', ' ') . ' j'; }
@@ -246,10 +248,6 @@ include __DIR__ . '/../../templates/header.php';
 .fin-src td:first-child{color:#64748b;width:38%}
 .fin-maj{margin:0 0 10px;font-size:12px;color:#64748b}
 .fin-bandeau{display:none;align-items:center;gap:12px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:13px}
-.fin-onglets{display:flex;gap:4px;border-bottom:2px solid var(--border);margin-bottom:16px}
-.fin-onglet{padding:10px 18px;font-size:13.5px;font-weight:700;color:#64748b;text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-2px;display:inline-flex;align-items:center;gap:7px}
-.fin-onglet:hover{color:var(--navy)}
-.fin-onglet.actif{color:var(--navy);border-bottom-color:var(--blue)}
 .fin-tdb-wrap{overflow:auto;max-height:70vh}
 .fin-tdb{border-collapse:separate;border-spacing:0;font-size:12px;min-width:100%}
 .fin-tdb th,.fin-tdb td{border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:7px 9px;white-space:nowrap}
@@ -288,13 +286,7 @@ include __DIR__ . '/../../templates/header.php';
 <?php $fin_sync = fin_derniere_sync(); ?>
 <p class="fin-maj">Paiements CIL synchronisés <?= $fin_sync ? 'le ' . h(fmt_datetime($fin_sync)) : ': jamais' ?></p>
 
-<nav class="fin-onglets" aria-label="Vues du suivi des dossiers">
-  <a class="fin-onglet <?= $vue === 'synthese' ? 'actif' : '' ?>" href="<?= h($lien(['vue' => '', 'page' => ''])) ?>" <?= $vue === 'synthese' ? 'aria-current="page"' : '' ?>><i class="ph ph-chart-bar" aria-hidden="true"></i> Synthèse</a>
-  <a class="fin-onglet <?= $vue === 'tableau' ? 'actif' : '' ?>" href="<?= h($lien(['vue' => 'tableau', 'page' => ''])) ?>" <?= $vue === 'tableau' ? 'aria-current="page"' : '' ?>><i class="ph ph-table" aria-hidden="true"></i> Tableau de bord</a>
-</nav>
-
-<form class="fin-toolbar" method="GET">
-  <?php if ($vue === 'tableau'): ?><input type="hidden" name="vue" value="tableau"><?php endif; ?>
+<form class="fin-toolbar" method="GET" action="<?= h($fin_script) ?>">
   <div class="fin-fg"><label for="f-du">Du</label><input type="date" id="f-du" name="du" value="<?= h($f['du']) ?>"></div>
   <div class="fin-fg"><label for="f-au">Au</label><input type="date" id="f-au" name="au" value="<?= h($f['au']) ?>"></div>
   <div class="fin-fg"><label for="f-periode">Période selon</label>
@@ -333,7 +325,7 @@ include __DIR__ . '/../../templates/header.php';
   <?php endif; ?>
   <div class="fin-fg"><label for="f-q">VIN, chrono, NSIIV, immat., n° bon</label><input type="search" id="f-q" name="q" value="<?= h($f['q']) ?>" placeholder="Rechercher" style="width:180px"></div>
   <button type="submit" class="btn btn-primary">Filtrer</button>
-  <a href="dossiers.php<?= $vue === 'tableau' ? '?vue=tableau' : '' ?>" class="btn btn-secondary">Réinitialiser</a>
+  <a href="<?= h($fin_script) ?>" class="btn btn-secondary">Réinitialiser</a>
 </form>
 
 <?php if ($vue === 'synthese'): ?>
