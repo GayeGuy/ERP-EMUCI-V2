@@ -2454,7 +2454,8 @@ function fin_tableau_colonnes(): array {
     ];
 }
 
-/** Filtre « Caisse » : situations de paiement BKE / KGO, comme fin_reliquat(). */
+/** Filtre « Caisse » : situations de paiement BKE / KGO, comme fin_reliquat() ;
+ *  « Payé en caisse » et « Tout paiement en caisse » : tous centres. */
 const FIN_SITUATIONS_CAISSE = [
     'reste'         => 'Reste à payer (à payer ou reliquat dû)',
     'a_payer'       => 'À payer',
@@ -2469,13 +2470,17 @@ function fin_situation_caisse_sql(string $s): ?string {
     $t = FIN_TOLERANCE_ECART;
     $reste = "reste_a_payer > $t AND COALESCE(etape, '') <> 'pose'";
     $solde = "reste_a_payer <= $t AND montant_caisse IS NOT NULL";
+    // Paiement en caisse connu : point caisse, ou « ENCAISSER » dans l'export Caisse.
+    $caisse = "(COALESCE(montant_caisse, 0) > 0 OR COALESCE(caisse_statut, '') = 'ENCAISSER')";
     return [
         'reste'         => "($reste)",
         'a_payer'       => "($reste AND COALESCE(montant_paye, 0) <= 0)",
         'reliquat_du'   => "($reste AND montant_paye > 0)",
         'reliquat_paye' => "($solde AND montant_caisse + $t < montant_attendu)",
-        'paye_caisse'   => "($solde AND montant_caisse + $t >= montant_attendu)",
-        'caisse'        => "(reste_a_payer IS NOT NULL AND montant_caisse IS NOT NULL)",
+        // Tous centres ; un dossier BKE / KGO qui doit encore un reliquat reste
+        // dans « Reliquat dû ».
+        'paye_caisse'   => "($caisse AND NOT COALESCE($reste, false))",
+        'caisse'        => $caisse,
     ][$s] ?? null;
 }
 
