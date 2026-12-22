@@ -100,6 +100,11 @@ const FIN_ETAPES = [
     'pose'       => 'Posé',
 ];
 
+// Filtre « Complet » de la liste Étape (pas une étape : aucun dossier n'a
+// cette valeur) : circuit de son canal entièrement franchi, voir fin_complet_sql.
+const FIN_ETAPE_COMPLET = 'complet';
+const FIN_ETAPE_COMPLET_LIBELLE = 'Complet (circuit fini)';
+
 const FIN_CANAUX = ['CIL' => 'CIL', 'DGTTC' => 'DGTTC', 'FDS' => 'FDS', 'REIMMAT' => 'Reimmat', 'SPECIALE' => 'Opération spéciale'];
 
 // Catégorie affichée à la place du genre détaillé, et clé des tarifs (le genre
@@ -1898,6 +1903,7 @@ function fin_filtres_sql(array $f): array {
     // « Réconcilié » : tous les dossiers réconciliés dans X3, posés ou non (un
     // dossier posé est à l'étape « Posé », le filtre strict n'en montrait aucun).
     if (($f['etape'] ?? '') === 'reconcilie') $w[] = 'est_reconcilie';
+    elseif (($f['etape'] ?? '') === FIN_ETAPE_COMPLET) $w[] = fin_complet_sql();
     elseif (!empty($f['etape']) && isset(FIN_ETAPES[$f['etape']])) { $w[] = 'etape = ?'; $p[] = $f['etape']; }
     if (!empty($f['anomalie'])) {
         if (isset(fin_anomalies()[$f['anomalie']])) $w[] = $f['anomalie'];
@@ -2358,6 +2364,19 @@ function fin_export_colonnes(): array {
 // qu'une ligne par dossier), sont affichés une seule fois, figés à gauche
 // avec le type d'enrôlement et le type de dossier (4e élément du groupe à
 // true). L'export garde la disposition du fichier.
+// Dossier complet : toutes les étapes de son circuit franchies. CIL : ouvert,
+// reçu, réconcilié (ou payé par bon), posé. Reimmat, DGTTC, FDS, opération
+// spéciale : pas d'ouverture CIL, seulement reçu, réconcilié, posé. Centres
+// réglés en caisse (BKE, KGO, sans réconciliation X3) : la caisse en tient
+// lieu (encaissé, ou plus rien à payer).
+function fin_complet_sql(): string {
+    $sans_rec = implode(', ', array_map(fn($c) => get_db()->quote($c), FIN_CENTRES_SANS_RECONCILIATION));
+    $caisse = "substring(chrono FROM '^[A-Z]{3}') IN ($sans_rec)"
+            . (fin_paiements_pret() ? " AND reste_a_payer = 0" : " AND false");
+    return "(est_recu AND est_pose AND (canal IS DISTINCT FROM 'CIL' OR est_ouvert)
+             AND (est_reconcilie OR paye_par_bon OR ($caisse)))";
+}
+
 // Dossier sans chrono (ni CIL, ni Reimmat).
 function fin_sans_chrono_sql(): string {
     return fin_reimat_pret() ? '(chrono IS NULL AND chrono_reimmat IS NULL)' : 'chrono IS NULL';

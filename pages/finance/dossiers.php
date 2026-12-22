@@ -327,6 +327,7 @@ include __DIR__ . '/../../templates/header.php';
   <div class="fin-fg"><label for="f-etape">Étape</label>
     <select id="f-etape" name="etape"><option value="">Toutes</option>
       <?php foreach (FIN_ETAPES as $k => $l): ?><option value="<?= $k ?>" <?= $f['etape'] === $k ? 'selected' : '' ?>><?= h($l) ?></option><?php endforeach; ?>
+      <option value="<?= FIN_ETAPE_COMPLET ?>" <?= $f['etape'] === FIN_ETAPE_COMPLET ? 'selected' : '' ?>><?= h(FIN_ETAPE_COMPLET_LIBELLE) ?></option>
     </select></div>
   <div class="fin-fg"><label for="f-anomalie">Exception</label>
     <select id="f-anomalie" name="anomalie"><option value="">—</option>
