@@ -155,7 +155,7 @@ if (($_GET['export'] ?? '') === 'xlsx') {
 
 $par_page = 50;
 $page = max(1, (int)($_GET['page'] ?? 1));
-$kpi = $lignes = $couverture = $genres = [];
+$kpi = $lignes = $genres = [];
 $total = 0;
 if ($pret) {
     [$where, $params] = fin_filtres_sql($f_sql);
@@ -167,19 +167,17 @@ if ($pret) {
     if (isset(fin_anomalies()['a_trop_percu']))
         $kpi['a_trop_percu'] = (int)db_fetch_value("SELECT COUNT(*) FROM fin_dossiers WHERE $w_sc AND a_trop_percu", $p_sc);
     $total = (int)($kpi['total'] ?? 0);
-    $lignes = db_fetch_all(
-        "SELECT " . ($vue === 'tableau' ? '*' : "cle, vin, chrono, " . (fin_reimat_pret() ? 'chrono_reimmat, date_paiement_reimmat, ' : '') . "nsiiv, immat, canal, type_dossier, genre, date_paiement, date_reception, date_pose,
-                montant_dossier, montant_attendu, montant_reconcilie, code_rec, ecart, etape, paye_par_bon,
-                " . (fin_paiements_pret() ? 'montant_caisse, montant_paye, reste_a_payer, ' : '') . implode(', ', array_keys(fin_anomalies()))) . "
-         FROM fin_dossiers WHERE $where
+    // Liste : onglet Tableau de bord seulement (la Synthèse n'affiche que les compteurs).
+    if ($vue === 'tableau') $lignes = db_fetch_all("SELECT * FROM fin_dossiers WHERE $where
          ORDER BY " . fin_periode_sql($f['periode']) . " DESC NULLS LAST, cle LIMIT $par_page OFFSET " . (($page - 1) * $par_page), $params);
-    $couverture = fin_couverture();
     $genres = FIN_CATEGORIES;
 }
 $f_vue = $f + ['vue' => $vue === 'tableau' ? 'tableau' : ''];
 $qs = array_filter($f_vue, fn($v) => $v !== '');
 $base_url = 'dossiers.php?' . http_build_query($qs);
 $lien = fn(array $sup) => 'dossiers.php?' . http_build_query(array_filter(array_merge($f_vue, $sup), fn($v) => $v !== ''));
+// Cartes de la Synthèse : ouvrent le Tableau de bord sur les dossiers concernés.
+$lien_tdb = fn(array $sup) => $lien(['vue' => 'tableau', 'page' => ''] + $sup);
 
 function fin_fcfa($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 0, ',', ' '); }
 function fin_jours($n): string { return $n === null || $n === '' ? '—' : number_format((float)$n, 1, ',', ' ') . ' j'; }
@@ -219,15 +217,6 @@ include __DIR__ . '/../../templates/header.php';
 .fin-alerte.info .v{color:#1e40af}
 .fin-alerte .l{font-size:12px;color:#334155;margin-top:2px}
 .fin-ttl{font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;font-weight:800;color:var(--navy);margin:20px 0 10px}
-.fin-cov{background:white;border:1px solid var(--border);border-radius:14px;padding:12px 16px;margin-bottom:18px;font-size:12.5px}
-.fin-cov summary{cursor:pointer;font-weight:700;color:var(--navy)}
-.fin-cov table{width:100%;border-collapse:collapse;margin-top:10px}
-.fin-cov td,.fin-cov th{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}
-.fin-table{width:100%;border-collapse:collapse;font-size:12.5px}
-.fin-table th{white-space:nowrap}
-.fin-table td{padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-.fin-table tr.clic{cursor:pointer}
-.fin-table tr.clic:hover td{background:#f8fafc}
 .fin-mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .fin-sub{font-size:11px;color:#64748b}
 .fin-pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700;white-space:nowrap;margin:1px 2px 1px 0}
@@ -356,7 +345,7 @@ include __DIR__ . '/../../templates/header.php';
       'reconcilie' => ['Réconciliés dans X3, posés ou non', fin_fcfa($kpi['n_reconcilies'] ?? 0)],
       'pose'       => ['Plaques posées', fin_fcfa($kpi['n_pose'] ?? 0)],
   ] as $k => [$sous, $n]): $i++; ?>
-  <a class="fin-etape <?= $f['etape'] === $k ? 'actif' : '' ?>" href="<?= h($lien(['etape' => $f['etape'] === $k ? '' : $k, 'page' => ''])) ?>">
+  <a class="fin-etape <?= $f['etape'] === $k ? 'actif' : '' ?>" href="<?= h($lien_tdb(['etape' => $k])) ?>">
     <div class="n"><?= $n ?></div>
     <div class="l"><span class="num"><?= $i ?></span><?= h(FIN_ETAPES[$k]) ?></div>
     <div class="s"><?= h($sous) ?></div>
@@ -395,38 +384,24 @@ include __DIR__ . '/../../templates/header.php';
 <div class="fin-ttl">Les exceptions</div>
 <div class="fin-grid">
   <?php foreach (fin_anomalies() as $k => $l): $n = (int)($kpi[$k] ?? 0); ?>
-  <a class="fin-alerte <?= $n === 0 ? 'zero' : '' ?> <?= $f['anomalie'] === $k ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === $k ? '' : $k, 'page' => ''])) ?>">
+  <a class="fin-alerte <?= $n === 0 ? 'zero' : '' ?> <?= $f['anomalie'] === $k ? 'actif' : '' ?>" href="<?= h($lien_tdb(['anomalie' => $k])) ?>">
     <div class="v"><?= fin_fcfa($n) ?></div>
     <div class="l"><?= h($l) ?><?= $k === 'a_ecart' && $n ? ' · ' . fin_fcfa($kpi['mt_ecart']) . ' FCFA' : '' ?><?= $k === 'a_trop_percu' ? ', toutes dates' : '' ?></div>
   </a>
   <?php endforeach; ?>
-  <a class="fin-alerte info <?= $f['anomalie'] === 'bon' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'bon' ? '' : 'bon', 'page' => ''])) ?>">
+  <a class="fin-alerte info <?= $f['anomalie'] === 'bon' ? 'actif' : '' ?>" href="<?= h($lien_tdb(['anomalie' => 'bon'])) ?>">
     <div class="v"><?= fin_fcfa($kpi['n_bon'] ?? 0) ?></div>
     <div class="l">Payés par bon (réconciliés à 0)</div>
   </a>
-  <a class="fin-alerte info <?= $f['anomalie'] === 'sans_chrono' ? 'actif' : '' ?>" href="<?= h($lien(['anomalie' => $f['anomalie'] === 'sans_chrono' ? '' : 'sans_chrono', 'page' => ''])) ?>">
+  <a class="fin-alerte info <?= $f['anomalie'] === 'sans_chrono' ? 'actif' : '' ?>" href="<?= h($lien_tdb(['anomalie' => 'sans_chrono'])) ?>">
     <div class="v"><?= fin_fcfa($kpi['n_sans_chrono'] ?? 0) ?></div>
     <div class="l">Sans chrono, toutes dates (Reimmat sans chrono : NSIIV)</div>
   </a>
 </div>
 
-<details class="fin-cov">
-  <summary>Période couverte par chaque source</summary>
-  <div style="margin-top:6px;color:#64748b">Une exception n'a de sens que sur les dates couvertes par toutes les sources : un dossier payé chez CIL
-    en août paraît « non reçu » tant que l'export Brique d'août n'a pas été importé.</div>
-  <table>
-    <thead><tr><th>Source</th><th>Lignes</th><th>Du</th><th>Au</th><th>Dernier import</th></tr></thead>
-    <tbody>
-    <?php foreach ($couverture as $src => $c): ?>
-      <tr><td><?= h(FIN_SOURCES[$src]) ?></td><td><?= fin_fcfa($c['n']) ?></td><td><?= fmt_date($c['du']) ?></td><td><?= fmt_date($c['au']) ?></td>
-          <td><?= $c['dernier'] ? h(fmt_datetime($c['dernier'])) : '—' ?></td></tr>
-    <?php endforeach; ?>
-    </tbody>
-  </table>
-  <?php if ($peut_importer): ?><div style="margin-top:8px"><a href="imports.php">Importer un export ou synchroniser l'API CIL</a></div><?php endif; ?>
-</details>
 <?php endif; ?>
 
+<?php if ($vue === 'tableau'): ?>
 <div class="card" style="padding:0;overflow:hidden">
   <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
     <div style="font-weight:800;color:var(--navy)">Dossiers <span class="fin-sub">(<?= fin_fcfa($total) ?>)</span></div>
@@ -439,7 +414,7 @@ include __DIR__ . '/../../templates/header.php';
       <?php endif; ?>
     </div>
   </div>
-  <?php if ($vue === 'tableau'): $tdb = fin_tableau_colonnes_ecran(); ?>
+  <?php $tdb = fin_tableau_colonnes_ecran(); ?>
   <div class="fin-tdb-wrap">
   <table class="fin-tdb">
     <thead>
@@ -473,51 +448,9 @@ include __DIR__ . '/../../templates/header.php';
     </tbody>
   </table>
   </div>
-  <?php else: ?>
-  <div class="table-wrap">
-  <table class="fin-table">
-    <thead><tr>
-      <th>Dossier</th><th>Canal / type</th><th>Genre</th>
-      <th>Payé</th><th>Reçu</th><th>Posé</th>
-      <th style="text-align:right">Attendu</th><th style="text-align:right">Réconcilié</th><th style="text-align:right">Écart</th>
-      <th>Statut</th>
-    </tr></thead>
-    <tbody>
-    <?php if (!$lignes): ?>
-      <tr><td colspan="10" style="text-align:center;padding:36px;color:#64748b">Aucun dossier pour ces filtres.</td></tr>
-    <?php endif; ?>
-    <?php foreach ($lignes as $l): ?>
-      <tr class="clic" data-cle="<?= h($l['cle']) ?>" tabindex="0">
-        <td><div class="fin-mono"><?= h($l['vin'] ?? '—') ?></div>
-            <div class="fin-sub fin-mono"><?= h(implode(' · ', array_filter([$l['chrono'], $l['chrono_reimmat'] ?? null, $l['nsiiv'], $l['immat']]))) ?></div></td>
-        <td><?= h(FIN_CANAUX[$l['canal']] ?? '—') ?><div class="fin-sub"><?= h($l['type_dossier'] ?? '') ?></div></td>
-        <td><?= h(fin_categorie_libelle($l['genre']) ?? '—') ?></td>
-        <td><?= fmt_date($l['date_paiement'] ?? $l['date_paiement_reimmat'] ?? null) ?></td>
-        <td><?= fmt_date($l['date_reception']) ?></td>
-        <td><?= fmt_date($l['date_pose']) ?></td>
-        <td style="text-align:right"><?= fin_fcfa($l['montant_attendu']) ?></td>
-        <?php // BKE / KGO : plus de réconciliation, le client paie le reliquat en caisse.
-              $hors_rec = ($l['reste_a_payer'] ?? null) !== null && $l['montant_reconcilie'] === null; ?>
-        <td style="text-align:right"><?= $l['montant_reconcilie'] !== null ? fin_fcfa($l['montant_reconcilie']) : ($hors_rec ? '<span class="fin-sub">sans réconciliation</span>' : '—') ?></td>
-        <td style="text-align:right" class="<?= $l['ecart'] !== null && (float)$l['ecart'] != 0 ? ((float)$l['ecart'] < 0 ? 'fin-ecart-neg' : 'fin-ecart-pos') : '' ?>">
-          <?= $l['ecart'] !== null && (float)$l['ecart'] != 0 ? ((float)$l['ecart'] > 0 ? '+' : '') . fin_fcfa($l['ecart']) : '—' ?></td>
-        <td><span class="fin-pill <?= h($l['etape'] ?? '') ?>"><?= h(FIN_ETAPES[$l['etape']] ?? '—') ?></span>
-          <?php if ($l['paye_par_bon']): ?><span class="fin-pill bon">Bon</span><?php endif; ?>
-          <?php // Reliquat BKE / KGO : reste dû au prix homologué, ou payé en caisse.
-          $rq = fin_reliquat($l); $reliquat = $rq && $rq[1] === 'reliquat';
-          if ($rq): ?>
-          <span class="fin-pill <?= $rq[1] ?>" title="Prix homologué <?= fin_fcfa($l['montant_attendu']) ?> FCFA, déjà payé <?= fin_fcfa((float)($l['montant_paye'] ?? 0)) ?> FCFA"><?= h($rq[0]) ?><?= $reliquat ? ' : ' . fin_fcfa($l['reste_a_payer']) : '' ?></span>
-          <?php endif; ?>
-          <?php foreach (fin_anomalies() as $k => $al): if ($l[$k]): ?><span class="fin-pill alerte"><?= h($al) ?></span><?php endif; endforeach; ?>
-        </td>
-      </tr>
-    <?php endforeach; ?>
-    </tbody>
-  </table>
-  </div>
-  <?php endif; ?>
   <?= pagination($total, $par_page, $page, $base_url) ?>
 </div>
+<?php endif; ?>
 
 <div class="fin-modal-bg" id="fin-modal">
   <div class="fin-modal" role="dialog" aria-modal="true" aria-labelledby="fin-modal-titre">
