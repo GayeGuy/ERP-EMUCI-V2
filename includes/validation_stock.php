@@ -258,7 +258,7 @@ function vs_notifier_gsb_ecart(int $site_id, string $date, string $site_nom, int
 //    autorise_ecart) : seule une validation encore auto (ou l'absence de
 //    validation) peut être (re)calculée ici.
 //    Retour : 'pas_valide' | 'deja_traite' | 'pas_import' | 'valide_auto' | 'ecart_detecte'
-function vs_evaluer_site_gsb(int $site_id, string $date, int $user_id, ?array $result = null): string {
+function vs_evaluer_site_gsb(int $site_id, string $date, ?int $user_id, ?array $result = null): string {
     if (vs_point18h_statut($site_id, $date) !== 'valide') return 'pas_valide';
 
     $exist = db_fetch_one(
