@@ -285,17 +285,14 @@ if ($fSearch) {
 }
 $mes = $detail ? [] : db_fetch_all(
     "SELECT d.id, d.numero, d.type_code, d.statut, d.created_at, d.etape_actuelle,
+            d.workflow_snapshot, d.traite_it,
             (u.prenom || ' ' || u.nom) AS demandeur_nom
      FROM di_demandes d JOIN users u ON u.id = d.demandeur_id
      WHERE $where ORDER BY d.created_at DESC",
     $params
 );
 $type_labels = [];
-$wf_cache    = [];
-foreach (di_types_actifs() as $t) {
-    $type_labels[$t['code']] = $t['label'];
-    $wf_cache[$t['code']]    = json_decode($t['workflow'] ?? '[]', true) ?: [];
-}
+foreach (di_types_actifs() as $t) $type_labels[$t['code']] = $t['label'];
 
 // ── Mini-dashboard (vue liste uniquement)
 $di_stats = ['en_attente'=>0,'en_cours'=>0,'approuve'=>0,'rejete'=>0,'brouillon'=>0];
@@ -615,9 +612,12 @@ include __DIR__ . '/../templates/header.php';
       <tbody>
       <?php $rang = 0; foreach ($mes as $m): $rang++;
         $url = APP_URL.'/pages/demandes.php?id='.(int)$m['id'];
-        $wf  = $wf_cache[$m['type_code']] ?? [];
+        // Circuit figé à la soumission, comme sur la fiche de la demande.
+        $m['workflow_snapshot'] = json_decode($m['workflow_snapshot'] ?? '[]', true) ?: [];
+        $wf  = di_workflow_of($m);
         $idx = (int)($m['etape_actuelle'] ?? 0);
         if ($m['statut'] === 'approuve')            $etape_lbl = 'Approuvée';
+        elseif (di_statut_effectif($m) === 'traite') $etape_lbl = 'Traitée';
         elseif ($m['statut'] === 'approuve_traitement') $etape_lbl = 'Traitement IT';
         elseif ($m['statut'] === 'rejete')   $etape_lbl = 'Rejetée';
         elseif ($m['statut'] === 'brouillon') $etape_lbl = 'Brouillon';
