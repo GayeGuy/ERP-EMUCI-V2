@@ -267,6 +267,8 @@ include __DIR__ . '/../templates/header.php';
 .mouv-detail{font-size:12px;color:var(--muted);margin-top:2px}
 .mouv-date{font-size:12px;color:var(--muted);white-space:nowrap}
 .mouv-scroll{max-height:600px;overflow-y:auto}
+/* Téléphone : la date et les boutons passent sous le détail du mouvement. */
+@media (max-width:768px){.mouv-row{flex-wrap:wrap;gap:8px 10px}.mouv-info{flex:1 1 calc(100% - 130px);min-width:0}.mouv-date{flex:1 1 100%}}
 
 .modal-overlay{display:none;position:fixed;inset:0;z-index:500;background:rgba(13,31,53,.5);backdrop-filter:blur(4px);align-items:center;justify-content:center}
 .modal-overlay.open{display:flex}
