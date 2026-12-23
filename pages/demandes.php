@@ -334,6 +334,14 @@ include __DIR__ . '/../templates/header.php';
   .di-tbl th{text-align:left;padding:12px 16px;font-size:12px;color:var(--muted,#7f8c8d);background:var(--input,#f8fafc)}
   .di-tbl td{padding:13px 16px;border-top:1px solid var(--border,#eef2f7);font-size:14px}
   .di-tbl tr:hover td{background:var(--input,#f8fafc)}
+  /* Statut et étape : une étiquette longue se replie dans son cadre au lieu
+     de se couper en deux morceaux, sans élargir le tableau. */
+  .di-tbl td:nth-child(5) span,.di-tbl td:nth-child(6) span{display:inline-block;line-height:1.35}
+  @media(min-width:769px){
+    .di-tbl th,.di-tbl td{padding-left:12px;padding-right:12px}
+    .di-tbl td:nth-child(5){min-width:104px}
+    .di-tbl td:nth-child(6){min-width:124px}
+  }
   .di-empty{text-align:center;padding:50px 20px;color:var(--muted,#7f8c8d)}
   .di-card{background:var(--card,#fff);border:1.5px solid var(--border,#e2e8f0);border-radius:16px;padding:24px;margin-bottom:18px}
   .di-steps{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
