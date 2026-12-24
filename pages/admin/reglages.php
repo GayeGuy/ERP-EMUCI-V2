@@ -13,6 +13,7 @@ require_once __DIR__ . '/../../includes/audit.php';
 require_once __DIR__ . '/../../includes/helpers.php';
 require_once __DIR__ . '/../../includes/notifications.php';
 require_once __DIR__ . '/../../includes/optoplate_direct.php';
+require_once __DIR__ . '/../../includes/brique_croisement.php';
 require_once __DIR__ . '/../../includes/commande_flux.php';
 
 require_auth();
@@ -134,6 +135,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         json_response(true, $r['trouve'] ? "Réponse reçue en {$r['duree_ms']} ms." : "Rien ne correspond (404), réponse en {$r['duree_ms']} ms.",
             ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null] + $res);
     }
+    // ── Essai de croisement : démarrer, avancer d'une étape, abandonner
+    if ($action === 'croisement_debut') {
+        ini_set('memory_limit', '256M');
+        $du = (string)($_POST['du'] ?? '');
+        $au = (string)($_POST['au'] ?? '');
+        try { $r = bc_demarrer($du, $au, (string)($_POST['format'] ?? 'iso')); }
+        catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        audit_log($user['id'], 'READ', 'app_parametres', 0, "Essai de croisement Brique du $du au $au : {$r['plaques']} plaque(s)");
+        json_response(true, '', $r);
+    }
+    if ($action === 'croisement_suite') {
+        try { $r = bc_avancer((string)($_POST['jeton'] ?? '')); }
+        catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        json_response(true, '', $r);
+    }
+    if ($action === 'croisement_stop') {
+        unset($_SESSION[BC_SESSION]);
+        json_response(true, 'Essai arrêté.');
+    }
     // ── OptoPlate en direct : enregistrer
     if ($action === 'opto_enregistrer') {
         $url   = rtrim(trim((string)($_POST['url'] ?? '')), '/');
@@ -252,6 +272,18 @@ include __DIR__ . '/../../templates/header.php';
 .rg-dates[hidden]{display:none}
 @media (max-width:760px){.rg-essai{grid-template-columns:1fr 1fr}.rg-essai .rg-saisie{grid-column:1/-1}}
 @media (max-width:460px){.rg-dates{grid-template-columns:1fr 1fr}.rg-dates>:last-child{grid-column:1/-1}}
+.rg-croise{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
+.rg-croise label{font-size:12.5px;font-weight:700;color:var(--navy)}
+.rg-croise .form-control{min-width:150px}
+.rg-croise [hidden]{display:none}
+.rg-croise progress{width:100%;height:10px;margin-top:12px}
+.rg-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+.rg-table th,.rg-table td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+.rg-table th{font-size:12px;color:var(--muted);font-weight:700}
+.rg-table td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
+.rg-bon{color:#065f46;font-weight:700}.rg-moyen{color:#92400e;font-weight:700}.rg-non{color:#991b1b;font-weight:700}
+#croiseBilan h4{margin:20px 0 0;font-size:14px;color:var(--navy)}
+#croiseBilan .rg-defile{overflow-x:auto}
 .rg-champs{margin-top:10px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 </style>
 
@@ -469,6 +501,27 @@ function basculerLivreur(valeur) {
     </div>
   </div>
 </div>
+
+<div class="card" style="margin-top:18px">
+  <div class="card-header"><h3><i class="ph ph-link" aria-hidden="true"></i> Essai de croisement OptoPlate et Brique</h3></div>
+  <div style="padding:18px">
+    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Prend les plaques modifiées entre deux dates, puis cherche ce qui leur manque dans deux autres appels : OptoPlate par bobine, Brique par VIN. Le bilan montre la part des plaques complétées pour chaque information nécessaire à l'import. Rien n'est enregistré, et le bilan ne contient ni VIN, ni immatriculation, ni nom : vous pouvez le partager.
+      Commencez par une seule journée ; <?= BC_PLAQUES_MAX ?> plaques au plus. Laissez la page ouverte jusqu'à la fin.</div>
+    <form class="rg-croise" onsubmit="croiser(event)">
+      <div><label for="xDu">Du</label><input type="date" id="xDu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" required></div>
+      <div><label for="xAu">Au</label><input type="date" id="xAu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" required></div>
+      <div><label for="xFormat">Format envoyé</label>
+        <select id="xFormat" class="form-control">
+          <?php foreach (BRIQUE_FORMATS_DATE as $k => $f): ?><option value="<?= h($k) ?>"><?= h($f[0]) ?></option><?php endforeach; ?>
+        </select></div>
+      <button type="submit" class="btn btn-primary" id="xBtn"><i class="ph ph-link" aria-hidden="true"></i> Lancer le croisement</button>
+      <button type="button" class="btn btn-secondary" id="xStop" onclick="arreterCroisement()" hidden><i class="ph ph-stop" aria-hidden="true"></i> Arrêter</button>
+      <progress id="xBarre" value="0" max="1" hidden aria-label="Avancement du croisement"></progress>
+    </form>
+    <div id="resCroise" class="rg-res" role="status" aria-live="polite"></div>
+    <div id="croiseBilan" hidden></div>
+  </div>
+</div>
 <?php endif; ?>
 
 <script>
@@ -591,6 +644,116 @@ function telechargerJson() {
   URL.revokeObjectURL(a.href);
 }
 if (document.getElementById('eSource')) majTypes();
+
+// ── Essai de croisement ─────────────────────────────────────
+const INFOS_CROISEMENT = {
+  bobine:             ['N° de bobine', 'consommables modifiés'],
+  bobine_erp:         ['Bobine existante dans l\'ERP', 'stock de l\'ERP'],
+  vin:                ['VIN', 'consommables modifiés'],
+  pose:               ['Date de pose (plaques posées)', 'consommables modifiés'],
+  impression:         ['Date d\'impression (déduite)', 'date de pose, sinon date de mise à jour'],
+  detail:             ['Plaque retrouvée par sa bobine', 'OptoPlate, par bobine'],
+  statut:             ['Statut exact', 'OptoPlate, par bobine'],
+  immat:              ['Immatriculation', 'OptoPlate, sinon Brique'],
+  type_plaque:        ['Type de plaque', 'OptoPlate, par bobine'],
+  site_id:            ['Id du site', 'OptoPlate, par bobine'],
+  site_erp:           ['Site reconnu dans l\'ERP (nom exact)', 'consommables modifiés'],
+  genre:              ['Genre du véhicule', 'Brique, par VIN'],
+  categorie:          ['Genre reconnu (VP, camion, semi, moto)', 'Brique, par VIN'],
+  date_desactivation: ['Date de désactivation (déduite)', 'date de mise à jour'],
+};
+let croisement = null;   // jeton de l'essai en cours
+const nbFr = n => Number(n).toLocaleString('fr-FR');
+
+async function croiser(e) {
+  e.preventDefault();
+  const btn = document.getElementById('xBtn'), stop = document.getElementById('xStop'),
+        barre = document.getElementById('xBarre'), bilan = document.getElementById('croiseBilan');
+  const terminer = () => { croisement = null; btn.disabled = false; stop.hidden = true; barre.hidden = true; };
+  btn.disabled = true; bilan.hidden = true;
+  resultat('resCroise', {success: true, message: 'Lecture des consommables modifiés…'});
+  let d = await appel({action: 'croisement_debut', du: document.getElementById('xDu').value,
+                       au: document.getElementById('xAu').value, format: document.getElementById('xFormat').value});
+  if (!d.success) { terminer(); resultat('resCroise', d); return; }
+  const jeton = croisement = d.data.jeton, t0 = Date.now();
+  stop.hidden = false; barre.hidden = false;
+  while (!d.data.resume) {
+    const x = d.data, reste = x.fait ? Math.round((Date.now() - t0) / x.fait * (x.total - x.fait) / 1000) : null;
+    barre.max = Math.max(1, x.total); barre.value = x.fait;
+    resultat('resCroise', {success: true, message: `${nbFr(x.plaques)} plaques, ${nbFr(x.bobines)} bobines, ${nbFr(x.vins)} véhicules : ${nbFr(x.fait)} appels sur ${nbFr(x.total)}`
+      + (reste === null ? '…' : reste > 90 ? `, encore ${Math.ceil(reste / 60)} min environ.` : `, encore ${reste} s environ.`)});
+    d = await appel({action: 'croisement_suite', jeton});
+    if (croisement !== jeton) return;          // arrêté entre-temps
+    if (!d.success) { terminer(); resultat('resCroise', d); return; }
+    if (!d.data.resume) await new Promise(r => setTimeout(r, 300));   // laisse passer les autres utilisateurs
+    if (croisement !== jeton) return;
+  }
+  terminer();
+  resultat('resCroise', {success: true, message: `Croisement terminé en ${nbFr(Math.max(1, Math.round((Date.now() - t0) / 1000)))} s.`});
+  afficherCroisement(d.data.resume);
+}
+async function arreterCroisement() {
+  croisement = null;
+  document.getElementById('xBtn').disabled = false;
+  document.getElementById('xStop').hidden = true;
+  document.getElementById('xBarre').hidden = true;
+  resultat('resCroise', await appel({action: 'croisement_stop'}));
+}
+function tableau(titres, lignes) {
+  const t = document.createElement('table'); t.className = 'rg-table';
+  const ajouter = (parent, balise, cellules) => {
+    const tr = parent.insertRow();
+    cellules.forEach(c => {
+      const td = document.createElement(balise);
+      if (c && typeof c === 'object') { td.textContent = c.t; td.className = c.c; } else td.textContent = c;
+      if (balise === 'th') td.scope = 'col';
+      tr.appendChild(td);
+    });
+  };
+  ajouter(t.createTHead(), 'th', titres);
+  const corps = t.createTBody();
+  lignes.forEach(l => ajouter(corps, 'td', l));
+  const div = document.createElement('div'); div.className = 'rg-defile'; div.appendChild(t);
+  return div;
+}
+function afficherCroisement(r) {
+  const b = document.getElementById('croiseBilan'); b.replaceChildren(); b.hidden = false;
+  const titre = t => { const h = document.createElement('h4'); h.textContent = t; b.appendChild(h); };
+  const texte = t => { const p = document.createElement('div'); p.className = 'rg-champs'; p.textContent = t; b.appendChild(p); };
+  titre(`Informations retrouvées, ${nbFr(r.plaques)} plaques du ${r.periode.split(' au ').map(d => d.split('-').reverse().join('/')).join(' au ')}`);
+  const lignes = Object.entries(INFOS_CROISEMENT).filter(([k]) => r.infos[k]).map(([k, [nom, source]]) => {
+    const i = r.infos[k], p = i.total ? Math.floor(i.ok * 100 / i.total) : 0;
+    return [nom, source, {t: `${nbFr(i.ok)} sur ${nbFr(i.total)}`, c: 'n'},
+            {t: `${p} %`, c: 'n ' + (p >= 98 ? 'rg-bon' : p >= 50 ? 'rg-moyen' : 'rg-non')}, i.manque.join(', ') || '—'];
+  });
+  lignes.push(['Type et motif de désactivation', r.champs_desact.length ? 'champ(s) reçu(s) : ' + r.champs_desact.join(', ') : 'aucun appel ne les renvoie',
+               {t: `${nbFr(r.desactivees)} plaque${r.desactivees > 1 ? 's' : ''} désactivée${r.desactivees > 1 ? 's' : ''}`, c: 'n'},
+               r.champs_desact.length ? {t: 'à étudier', c: 'n rg-moyen'} : {t: 'absent', c: 'n rg-non'}, '—']);
+  b.appendChild(tableau(['Information', 'Source', 'Plaques', 'Taux', 'Manquants (ex.)'], lignes));
+  texte('« Manquants » : jusqu\'à 5 n° de consommable pour lesquels l\'information n\'a pas été trouvée.');
+  const im = r.immat.egales + r.immat.differentes;
+  if (im) texte(`Immatriculations présentes à la fois dans OptoPlate et Brique : ${nbFr(im)}, dont ${nbFr(r.immat.differentes)} différente${r.immat.differentes > 1 ? 's' : ''}.`);
+  if (r.genres.length) {
+    titre('Genres de véhicule reçus');
+    b.appendChild(tableau(['Genre renvoyé par Brique', 'Type dans l\'ERP', 'Plaques', 'Séries de consommables'],
+      r.genres.map(g => [g.genre, g.type ? {t: g.type, c: 'rg-bon'} : {t: 'à préciser', c: 'rg-non'}, {t: nbFr(g.plaques), c: 'n'},
+                         Object.entries(g.series).map(([s, n]) => `${s} : ${nbFr(n)}`).join(', ')])));
+  }
+  titre('Statuts');
+  b.appendChild(tableau(['Consommables modifiés → statut par bobine', 'Plaques'], r.statuts.map(([s, n]) => [s, {t: nbFr(n), c: 'n'}])));
+  if (r.sites_inconnus.length) {
+    titre('Sites non reconnus dans l\'ERP');
+    b.appendChild(tableau(['Site OptoPlate', 'Plaques'], r.sites_inconnus.map(([s, n]) => [s, {t: nbFr(n), c: 'n'}])));
+  }
+  titre('Appels');
+  b.appendChild(tableau(['Appel', 'Réponses', 'Rien trouvé', 'Échecs', 'Durée moyenne'],
+    [['bobine', 'OptoPlate, par bobine'], ['vin', 'Brique, par VIN']].map(([k, nom]) => {
+      const a = r.appels[k], n = a.ok + a.absent;
+      return [nom, nbFr(a.ok), nbFr(a.absent), nbFr(a.echec), n ? `${nbFr(Math.round(a.ms / n))} ms` : '—'];
+    })));
+  r.erreurs.forEach(([m, n]) => texte(`Échec (${nbFr(n)} fois) : ${m}`));
+  texte(`Champs reçus. Consommables modifiés : ${r.champs.updated.join(', ')}. Par bobine : ${r.champs.bobine.join(', ') || 'aucun'}. Par VIN : ${r.champs.vin.join(', ') || 'aucun'}.`);
+}
 </script>
 
 <?php include __DIR__ . '/../../templates/footer.php'; ?>

@@ -191,14 +191,16 @@ function brique_consulter_periode(string $source, string $chemin, string $du, st
 }
 
 /**
- * GET /api/external/{source}/{chemin} ($chemin déjà encodé).
+ * GET /api/external/{source}/{chemin} ($chemin déjà encodé), en attendant
+ * $delai_max secondes au plus même si le réglage est plus long.
  * Renvoie ['trouve' => bool (false : 404, rien ne correspond),
  *          'donnees' => mixed (JSON décodé), 'brut' => string, 'code' => int, 'duree_ms' => int].
  * Lève BriqueErreur pour tout le reste.
  */
-function brique_lire(string $source, string $chemin, array $params = []): array {
+function brique_lire(string $source, string $chemin, array $params = [], int $delai_max = 120): array {
     if (($pb = brique_indisponible()) !== null) throw new BriqueErreur($pb);
     $c   = brique_config();
+    $c['delai'] = min($c['delai'], $delai_max);
     $url = $c['url'] . '/api/external/' . rawurlencode($source) . '/' . $chemin . ($params ? '?' . http_build_query($params) : '');
     $r = brique_http('GET', $url, null, brique_jeton()['jeton'], $c['delai']);
     // Jeton expiré ou révoqué côté Brique : une reconnexion, un nouvel essai.
@@ -228,18 +230,25 @@ function brique_lire(string $source, string $chemin, array $params = []): array 
 }
 
 /**
- * Résumé d'une réponse : ['lignes' => ?int, 'champs' => string[]]. Les lignes
- * sont la réponse elle-même si c'est une liste, sinon sa première liste
- * d'objets (réponses enveloppées : {"data":[…]}). Champs : relevés sur toutes
- * les lignes, « a.b » pour un objet imbriqué ; jamais de valeurs.
+ * Lignes d'une réponse : la réponse elle-même si c'est une liste, sinon sa
+ * première liste d'objets (réponses enveloppées : {"data":[…]}), sinon null.
+ */
+function brique_liste(mixed $donnees): ?array {
+    if (!is_array($donnees)) return null;
+    if (array_is_list($donnees)) return $donnees;
+    foreach ($donnees as $k => $v)
+        if ($k !== 'vehicles' && is_array($v) && array_is_list($v) && ($v === [] || is_array($v[0]))) return $v;
+    return null;
+}
+
+/**
+ * Résumé d'une réponse : ['lignes' => ?int, 'champs' => string[]] (lignes :
+ * brique_liste()). Champs : relevés sur toutes les lignes, « a.b » pour un
+ * objet imbriqué ; jamais de valeurs.
  */
 function brique_resume(mixed $donnees): array {
     if (!is_array($donnees)) return ['lignes' => null, 'champs' => []];
-    $liste = array_is_list($donnees) ? $donnees : null;
-    if ($liste === null) {
-        foreach ($donnees as $v)
-            if (is_array($v) && array_is_list($v) && ($v === [] || is_array($v[0]))) { $liste = $v; break; }
-    }
+    $liste  = brique_liste($donnees);
     $champs = [];
     foreach ($liste ?? [$donnees] as $l) {
         if (!is_array($l)) continue;
