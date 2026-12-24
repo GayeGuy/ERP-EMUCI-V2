@@ -117,12 +117,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         $source = (string)($_POST['source'] ?? '');
         $type   = (string)($_POST['type'] ?? '');
         $valeur = (string)($_POST['valeur'] ?? '');
+        $dates  = isset(BRIQUE_PERIODES[$type]);   // recherche entre deux dates
         try {
-            $r = brique_consulter($source, $type, $valeur);
+            if ($dates) {
+                ini_set('memory_limit', '256M');   // une période renvoie beaucoup de lignes
+                $du = (string)($_POST['du'] ?? '');
+                $au = (string)($_POST['au'] ?? '');
+                $r  = brique_consulter_periode($source, $type, $du, $au, (string)($_POST['format'] ?? 'iso'));
+                $valeur = "du $du au $au";
+            } else {
+                $r = brique_consulter($source, $type, $valeur);
+            }
         } catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
         audit_log($user['id'], 'READ', 'app_parametres', 0, "Essai Brique : $source / $type / " . mb_substr(trim($valeur), 0, 100));
+        $res = $r['trouve'] ? brique_resume($r['donnees']) : ['lignes' => null, 'champs' => []];
         json_response(true, $r['trouve'] ? "Réponse reçue en {$r['duree_ms']} ms." : "Rien ne correspond (404), réponse en {$r['duree_ms']} ms.",
-            ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null]);
+            ['code' => $r['code'], 'donnees' => $r['donnees'], 'brut' => $r['donnees'] === null ? $r['brut'] : null] + $res);
     }
     // ── OptoPlate en direct : enregistrer
     if ($action === 'opto_enregistrer') {
@@ -237,8 +247,12 @@ include __DIR__ . '/../../templates/header.php';
 .rg-res.ok{display:block;background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0}
 .rg-res.ko{display:block;background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
 .rg-json{max-height:460px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:9px;padding:12px;font-size:12px;line-height:1.45;white-space:pre;margin-top:10px}
-.rg-essai{display:grid;grid-template-columns:160px 170px 1fr auto;gap:10px;align-items:end}
-@media (max-width:760px){.rg-essai{grid-template-columns:1fr 1fr}}
+.rg-essai{display:grid;grid-template-columns:150px 220px 1fr auto;gap:10px;align-items:end}
+.rg-dates{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.rg-dates[hidden]{display:none}
+@media (max-width:760px){.rg-essai{grid-template-columns:1fr 1fr}.rg-essai .rg-saisie{grid-column:1/-1}}
+@media (max-width:460px){.rg-dates{grid-template-columns:1fr 1fr}.rg-dates>:last-child{grid-column:1/-1}}
+.rg-champs{margin-top:10px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 </style>
 
 <?php if (!$pret): ?>
@@ -406,7 +420,8 @@ function basculerLivreur(valeur) {
   <div class="card-header"><h3><i class="ph ph-magnifying-glass" aria-hidden="true"></i> Essai d'une consultation</h3></div>
   <div style="padding:18px">
     <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Interroge Brique (ou OptoPlate en direct) comme le fera l'ERP et affiche la réponse telle quelle. Elle peut contenir des données personnelles : ne la partagez qu'avec qui doit la voir.
-      Source « optoplate (direct) », recherche « chemin » : un chemin libre après l'adresse réglée, par exemple <code>consumables/bobine/H9913-12-1-B-69</code>.</div>
+      Source « optoplate (direct) », recherche « chemin » : un chemin libre après l'adresse réglée, par exemple <code>consumables/bobine/H9913-12-1-B-69</code>.
+      Recherches « période » et « consommables modifiés » : tout ce que la source renvoie entre deux dates, <?= BRIQUE_PERIODE_JOURS_MAX ?> jours au plus. Commencez par une seule journée.</div>
     <form class="rg-essai" onsubmit="essaiBrique(event)">
       <div>
         <label for="eSource" style="font-size:12.5px;font-weight:700;color:var(--navy)">Source</label>
@@ -417,16 +432,35 @@ function basculerLivreur(valeur) {
       </div>
       <div>
         <label for="eType" style="font-size:12.5px;font-weight:700;color:var(--navy)">Recherche par</label>
-        <select id="eType" class="form-control"></select>
+        <select id="eType" class="form-control" onchange="majSaisie()"></select>
       </div>
-      <div>
-        <label for="eValeur" style="font-size:12.5px;font-weight:700;color:var(--navy)">Valeur</label>
-        <input type="text" id="eValeur" class="form-control" maxlength="200" placeholder="N° de bobine, code, chrono, VIN, immatriculation…" required>
+      <div class="rg-saisie">
+        <div id="blocValeur">
+          <label for="eValeur" style="font-size:12.5px;font-weight:700;color:var(--navy)">Valeur</label>
+          <input type="text" id="eValeur" class="form-control" maxlength="200" placeholder="N° de bobine, code, chrono, VIN, immatriculation, site…" required>
+        </div>
+        <div id="blocDates" class="rg-dates" hidden>
+          <div>
+            <label for="eDu" style="font-size:12.5px;font-weight:700;color:var(--navy)">Du</label>
+            <input type="date" id="eDu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" disabled required>
+          </div>
+          <div>
+            <label for="eAu" style="font-size:12.5px;font-weight:700;color:var(--navy)">Au</label>
+            <input type="date" id="eAu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" disabled required>
+          </div>
+          <div>
+            <label for="eFormat" style="font-size:12.5px;font-weight:700;color:var(--navy)" title="La documentation de Brique ne précise pas le format attendu : si un format est refusé, essayez le suivant.">Format envoyé</label>
+            <select id="eFormat" class="form-control">
+              <?php foreach (BRIQUE_FORMATS_DATE as $k => $f): ?><option value="<?= h($k) ?>"><?= h($f[0]) ?></option><?php endforeach; ?>
+            </select>
+          </div>
+        </div>
       </div>
       <button type="submit" class="btn btn-primary" id="eBtn"><i class="ph ph-paper-plane-tilt" aria-hidden="true"></i> Interroger</button>
     </form>
     <div id="resEssai" class="rg-res" role="status" aria-live="polite"></div>
     <div id="blocJson" style="display:none">
+      <div id="resumeJson" class="rg-champs"></div>
       <div style="display:flex;gap:8px;margin-top:10px">
         <button type="button" class="btn btn-secondary btn-sm" onclick="copierJson()"><i class="ph ph-copy" aria-hidden="true"></i> Copier</button>
         <button type="button" class="btn btn-secondary btn-sm" onclick="telechargerJson()"><i class="ph ph-download-simple" aria-hidden="true"></i> Télécharger (.json)</button>
@@ -439,6 +473,9 @@ function basculerLivreur(valeur) {
 
 <script>
 const BRIQUE_SOURCES = <?= json_encode(BRIQUE_SOURCES + ['optoplate_direct' => array_merge(array_keys(OPTOPLATE_CHEMINS), ['chemin'])]) ?>;
+const BRIQUE_PERIODES = <?= json_encode(BRIQUE_PERIODES) ?>;
+const LIBELLES_TYPES = {'periode': 'période', 'consommables/updated': 'consommables modifiés'};
+const JSON_AFFICHE_MAX = 200000;   // au-delà, l'écran ne montre que le début
 let dernierJson = '', dernierNom = '';
 
 function appel(donnees) {
@@ -502,23 +539,45 @@ async function testerOpto(btn) {
 }
 function majTypes() {
   const s = document.getElementById('eSource').value;
-  document.getElementById('eType').innerHTML = (BRIQUE_SOURCES[s] || []).map(t => `<option value="${t}">${t}</option>`).join('');
+  const types = (BRIQUE_SOURCES[s] || []).concat(Object.keys(BRIQUE_PERIODES).filter(p => BRIQUE_PERIODES[p].includes(s)));
+  document.getElementById('eType').innerHTML = types.map(t => `<option value="${t}">${LIBELLES_TYPES[t] || t}</option>`).join('');
+  majSaisie();
+}
+// Une valeur, ou deux dates : les champs masqués sont désactivés pour ne pas
+// bloquer l'envoi du formulaire (required).
+function majSaisie() {
+  const dates = !!BRIQUE_PERIODES[document.getElementById('eType').value];
+  document.getElementById('blocValeur').hidden = dates;
+  document.getElementById('blocDates').hidden = !dates;
+  document.getElementById('eValeur').disabled = dates;
+  ['eDu', 'eAu'].forEach(i => document.getElementById(i).disabled = !dates);
 }
 async function essaiBrique(e) {
   e.preventDefault();
   const btn = document.getElementById('eBtn'), source = document.getElementById('eSource').value,
-        type = document.getElementById('eType').value, valeur = document.getElementById('eValeur').value.trim();
+        type = document.getElementById('eType').value, periode = !!BRIQUE_PERIODES[type],
+        du = document.getElementById('eDu').value, au = document.getElementById('eAu').value,
+        valeur = periode ? `${du}_${au}` : document.getElementById('eValeur').value.trim();
   btn.disabled = true;
   const direct = source === 'optoplate_direct';
   resultat('resEssai', {success: true, message: direct ? 'Interrogation d\'OptoPlate…' : 'Interrogation de Brique…'});
   document.getElementById('blocJson').style.display = 'none';
-  const d = await appel(direct ? {action: 'opto_essai', type, valeur} : {action: 'brique_essai', source, type, valeur});
+  const d = await appel(direct ? {action: 'opto_essai', type, valeur}
+    : periode ? {action: 'brique_essai', source, type, du, au, format: document.getElementById('eFormat').value}
+    : {action: 'brique_essai', source, type, valeur});
   btn.disabled = false;
   resultat('resEssai', d);
   if (!d.success || !d.data) return;
   dernierJson = d.data.donnees !== null ? JSON.stringify(d.data.donnees, null, 2) : (d.data.brut || '');
-  dernierNom  = `brique_${source}_${type}_${valeur.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
-  document.getElementById('sortieJson').textContent = dernierJson || '(réponse vide)';
+  dernierNom  = `brique_${source}_${type.replace('/', '_')}_${valeur.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
+  const lignes = d.data.lignes ?? null, champs = d.data.champs || [];
+  document.getElementById('resumeJson').textContent =
+    (lignes !== null ? `${lignes.toLocaleString('fr-FR')} ligne${lignes > 1 ? 's' : ''}. ` : '')
+    + (champs.length ? `Champs (${champs.length}) : ${champs.join(', ')}.` : '');
+  document.getElementById('sortieJson').textContent = !dernierJson ? '(réponse vide)'
+    : dernierJson.length > JSON_AFFICHE_MAX
+      ? dernierJson.slice(0, JSON_AFFICHE_MAX) + '\n… (début seulement : téléchargez le fichier pour tout avoir)'
+      : dernierJson;
   document.getElementById('blocJson').style.display = '';
 }
 function copierJson() {

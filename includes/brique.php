@@ -4,8 +4,11 @@
 //
 //  Brique expose GET /api/external/{source}/{type}/{valeur} : véhicules
 //  (CGI, Brique, OptoPlate), bobines et consommables (OptoPlate,
-//  Optotrace). L'ERP s'y connecte avec un compte de service (JWT, POST
-//  /auth/jwt) réglé dans Administration → Réglages.
+//  Optotrace). Depuis le 24/12/2026, aussi par dates (dateFrom, dateTo) :
+//  /api/external/{source}/periode et
+//  /api/external/optoplate/consommables/updated. L'ERP s'y connecte avec un
+//  compte de service (JWT, POST /auth/jwt) réglé dans Administration →
+//  Réglages.
 //
 //  Seules les consultations sont utilisées : jamais la création de
 //  plaques (/api/plate-number…), qui écrit dans le système
@@ -19,11 +22,26 @@ require_once __DIR__ . '/app_parametres.php';
 
 /** Consultations proposées par Brique : source → types de recherche. */
 const BRIQUE_SOURCES = [
-    'optoplate' => ['bobine', 'consommable', 'chrono', 'vin', 'immat'],
+    'optoplate' => ['bobine', 'consommable', 'chrono', 'vin', 'immat', 'site'],
     'optotrace' => ['consommable', 'commande', 'type_consommable'],
     'cgi'       => ['chrono', 'vin', 'immat'],
     'brique'    => ['chrono', 'vin', 'immat'],
 ];
+
+/** Consultations entre deux dates : chemin après la source → sources qui le proposent. */
+const BRIQUE_PERIODES = [
+    'periode'              => ['optoplate', 'optotrace', 'cgi', 'brique'],
+    'consommables/updated' => ['optoplate'],
+];
+/** Écritures possibles des dates : la documentation de Brique ne dit pas laquelle elle attend. */
+const BRIQUE_FORMATS_DATE = [
+    'iso'   => ['AAAA-MM-JJ', 'Y-m-d', 'Y-m-d'],
+    'heure' => ['AAAA-MM-JJTHH:MM:SS', 'Y-m-d\\T00:00:00', 'Y-m-d\\T23:59:59'],
+    'fr'    => ['JJ/MM/AAAA', 'd/m/Y', 'd/m/Y'],
+];
+const BRIQUE_PERIODE_JOURS_MAX = 31;
+/** Taille maximale d'une réponse : au-delà, la lecture est arrêtée (mémoire du serveur). */
+const BRIQUE_REPONSE_MAX = 10 * 1024 * 1024;
 
 /** Échec d'un appel à Brique, avec un message lisible par l'utilisateur. */
 class BriqueErreur extends RuntimeException {}
@@ -77,6 +95,8 @@ function brique_http(string $methode, string $url, ?array $json, ?string $jeton,
         CURLOPT_HTTPHEADER     => $entetes,
         CURLOPT_PROTOCOLS      => CURLPROTO_HTTP | CURLPROTO_HTTPS,
         CURLOPT_USERAGENT      => 'ERP-EMUCI',
+        CURLOPT_NOPROGRESS       => false,
+        CURLOPT_XFERINFOFUNCTION => fn($h, $total, $recu) => $recu > BRIQUE_REPONSE_MAX ? 1 : 0,
     ]);
     if ($json !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($json));
     if ($basic !== null) {
@@ -87,6 +107,8 @@ function brique_http(string $methode, string $url, ?array $json, ?string $jeton,
     $corps = curl_exec($ch);
     $code  = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $err   = $corps === false ? (curl_error($ch) ?: 'pas de réponse') : null;
+    if (curl_errno($ch) === CURLE_ABORTED_BY_CALLBACK)
+        throw new BriqueErreur('Réponse de plus de ' . intdiv(BRIQUE_REPONSE_MAX, 1024 * 1024) . ' Mo : lecture arrêtée. Réduisez la période demandée.');
     curl_close($ch);
     return ['code' => $code, 'corps' => $corps === false ? '' : (string)$corps, 'erreur' => $err,
             'duree_ms' => (int)round((microtime(true) - $t0) * 1000)];
@@ -139,19 +161,45 @@ function brique_jeton(bool $forcer = false): array {
     return $j;
 }
 
-/**
- * Consultation GET /api/external/{source}/{type}/{valeur}.
- * Renvoie ['trouve' => bool (false : 404, rien ne correspond),
- *          'donnees' => mixed (JSON décodé), 'brut' => string, 'code' => int, 'duree_ms' => int].
- * Lève BriqueErreur pour tout le reste.
- */
+/** Consultation GET /api/external/{source}/{type}/{valeur} : voir brique_lire(). */
 function brique_consulter(string $source, string $type, string $valeur): array {
     if (!in_array($type, BRIQUE_SOURCES[$source] ?? [], true)) throw new BriqueErreur("Recherche inconnue : $source / $type.");
     $valeur = trim($valeur);
     if ($valeur === '' || mb_strlen($valeur) > 100) throw new BriqueErreur('Valeur à rechercher manquante ou trop longue.');
+    return brique_lire($source, rawurlencode($type) . '/' . rawurlencode($valeur));
+}
+
+/**
+ * Consultation entre deux dates (AAAA-MM-JJ, bornes demandées comprises) :
+ * GET /api/external/{source}/{chemin}?dateFrom=…&dateTo=… (BRIQUE_PERIODES).
+ * $format : clé de BRIQUE_FORMATS_DATE. Voir brique_lire().
+ */
+function brique_consulter_periode(string $source, string $chemin, string $du, string $au, string $format = 'iso'): array {
+    if (!in_array($source, BRIQUE_PERIODES[$chemin] ?? [], true)) throw new BriqueErreur("Recherche inconnue : $source / $chemin.");
+    if (!isset(BRIQUE_FORMATS_DATE[$format])) throw new BriqueErreur('Format de date inconnu.');
+    $jour = function (string $v): DateTimeImmutable {
+        $d = DateTimeImmutable::createFromFormat('!Y-m-d', $v);
+        if (!$d || $d->format('Y-m-d') !== $v) throw new BriqueErreur('Indiquez une date de début et une date de fin.');
+        return $d;
+    };
+    [$d1, $d2] = [$jour($du), $jour($au)];
+    if ($d2 < $d1) throw new BriqueErreur('La date de fin est avant la date de début.');
+    if ($d1->diff($d2)->days >= BRIQUE_PERIODE_JOURS_MAX)
+        throw new BriqueErreur('Période trop longue : ' . BRIQUE_PERIODE_JOURS_MAX . ' jours au plus par appel.');
+    [, $f1, $f2] = BRIQUE_FORMATS_DATE[$format];
+    return brique_lire($source, $chemin, ['dateFrom' => $d1->format($f1), 'dateTo' => $d2->format($f2)]);
+}
+
+/**
+ * GET /api/external/{source}/{chemin} ($chemin déjà encodé).
+ * Renvoie ['trouve' => bool (false : 404, rien ne correspond),
+ *          'donnees' => mixed (JSON décodé), 'brut' => string, 'code' => int, 'duree_ms' => int].
+ * Lève BriqueErreur pour tout le reste.
+ */
+function brique_lire(string $source, string $chemin, array $params = []): array {
     if (($pb = brique_indisponible()) !== null) throw new BriqueErreur($pb);
     $c   = brique_config();
-    $url = $c['url'] . '/api/external/' . rawurlencode($source) . '/' . rawurlencode($type) . '/' . rawurlencode($valeur);
+    $url = $c['url'] . '/api/external/' . rawurlencode($source) . '/' . $chemin . ($params ? '?' . http_build_query($params) : '');
     $r = brique_http('GET', $url, null, brique_jeton()['jeton'], $c['delai']);
     // Jeton expiré ou révoqué côté Brique : une reconnexion, un nouvel essai.
     if (in_array($r['code'], [401, 302], true))
@@ -177,4 +225,28 @@ function brique_consulter(string $source, string $type, string $valeur): array {
         case 503: throw new BriqueErreur("La source « $source » n'est pas configurée côté Brique" . brique_message($r['corps']) . '.');
         default:  throw new BriqueErreur("Réponse inattendue de Brique (HTTP {$r['code']})" . brique_message($r['corps']) . '.');
     }
+}
+
+/**
+ * Résumé d'une réponse : ['lignes' => ?int, 'champs' => string[]]. Les lignes
+ * sont la réponse elle-même si c'est une liste, sinon sa première liste
+ * d'objets (réponses enveloppées : {"data":[…]}). Champs : relevés sur toutes
+ * les lignes, « a.b » pour un objet imbriqué ; jamais de valeurs.
+ */
+function brique_resume(mixed $donnees): array {
+    if (!is_array($donnees)) return ['lignes' => null, 'champs' => []];
+    $liste = array_is_list($donnees) ? $donnees : null;
+    if ($liste === null) {
+        foreach ($donnees as $v)
+            if (is_array($v) && array_is_list($v) && ($v === [] || is_array($v[0]))) { $liste = $v; break; }
+    }
+    $champs = [];
+    foreach ($liste ?? [$donnees] as $l) {
+        if (!is_array($l)) continue;
+        foreach ($l as $k => $v) {
+            if (is_array($v) && $v && !array_is_list($v)) foreach (array_keys($v) as $k2) $champs["$k.$k2"] = true;
+            else $champs[(string)$k] = true;
+        }
+    }
+    return ['lignes' => $liste === null ? null : count($liste), 'champs' => array_map('strval', array_keys($champs))];
 }
