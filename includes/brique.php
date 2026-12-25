@@ -22,18 +22,18 @@ require_once __DIR__ . '/app_parametres.php';
 
 /** Consultations proposées par Brique : source → types de recherche. */
 const BRIQUE_SOURCES = [
-    'optoplate' => ['bobine', 'consommable', 'chrono', 'vin', 'immat', 'site'],
-    'optotrace' => ['consommable', 'commande', 'type_consommable'],
-    'cgi'       => ['chrono', 'vin', 'immat'],
-    'brique'    => ['chrono', 'vin', 'immat'],
+    'optoplate' => ['bobine', 'consommable', 'chrono', 'vin', 'immat', 'numero_nsiiv', 'site'],
+    'optotrace' => ['bobine', 'consommable', 'commande', 'type_consommable'],
+    'cgi'       => ['chrono', 'vin', 'immat', 'numero_nsiiv'],
+    'brique'    => ['chrono', 'vin', 'immat', 'numero_nsiiv'],
 ];
 
 /** Consultations entre deux dates : chemin après la source → sources qui le proposent. */
 const BRIQUE_PERIODES = [
-    'periode'              => ['optoplate', 'optotrace', 'cgi', 'brique'],
+    'periode'              => ['cgi', 'brique'],
     'consommables/updated' => ['optoplate'],
 ];
-/** Écritures possibles des dates : la documentation de Brique ne dit pas laquelle elle attend. */
+/** Écritures possibles des dates. Brique attend AAAA-MM-JJ, bornes comprises (collection Postman du 25/12/2026). */
 const BRIQUE_FORMATS_DATE = [
     'iso'   => ['AAAA-MM-JJ', 'Y-m-d', 'Y-m-d'],
     'heure' => ['AAAA-MM-JJTHH:MM:SS', 'Y-m-d\\T00:00:00', 'Y-m-d\\T23:59:59'],

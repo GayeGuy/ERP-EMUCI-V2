@@ -453,7 +453,7 @@ function basculerLivreur(valeur) {
   <div style="padding:18px">
     <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Interroge Brique (ou OptoPlate en direct) comme le fera l'ERP et affiche la réponse telle quelle. Elle peut contenir des données personnelles : ne la partagez qu'avec qui doit la voir.
       Source « optoplate (direct) », recherche « chemin » : un chemin libre après l'adresse réglée, par exemple <code>consumables/bobine/H9913-12-1-B-69</code>.
-      Recherches « période » et « consommables modifiés » : tout ce que la source renvoie entre deux dates, <?= BRIQUE_PERIODE_JOURS_MAX ?> jours au plus. Commencez par une seule journée.</div>
+      Recherche « n° NSIIV » : le n° de dossier, par exemple <code>20261223.10047</code>. Recherches « période » et « consommables modifiés » : tout ce que la source renvoie entre deux dates, <?= BRIQUE_PERIODE_JOURS_MAX ?> jours au plus. Commencez par une seule journée.</div>
     <form class="rg-essai" onsubmit="essaiBrique(event)">
       <div>
         <label for="eSource" style="font-size:12.5px;font-weight:700;color:var(--navy)">Source</label>
@@ -469,7 +469,7 @@ function basculerLivreur(valeur) {
       <div class="rg-saisie">
         <div id="blocValeur">
           <label for="eValeur" style="font-size:12.5px;font-weight:700;color:var(--navy)">Valeur</label>
-          <input type="text" id="eValeur" class="form-control" maxlength="200" placeholder="N° de bobine, code, chrono, VIN, immatriculation, site…" required>
+          <input type="text" id="eValeur" class="form-control" maxlength="200" placeholder="N° de bobine, code, chrono, VIN, immatriculation, n° NSIIV, site…" required>
         </div>
         <div id="blocDates" class="rg-dates" hidden>
           <div>
@@ -481,7 +481,7 @@ function basculerLivreur(valeur) {
             <input type="date" id="eAu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" disabled required>
           </div>
           <div>
-            <label for="eFormat" style="font-size:12.5px;font-weight:700;color:var(--navy)" title="La documentation de Brique ne précise pas le format attendu : si un format est refusé, essayez le suivant.">Format envoyé</label>
+            <label for="eFormat" style="font-size:12.5px;font-weight:700;color:var(--navy)" title="Brique attend AAAA-MM-JJ, dates de début et de fin comprises.">Format envoyé</label>
             <select id="eFormat" class="form-control">
               <?php foreach (BRIQUE_FORMATS_DATE as $k => $f): ?><option value="<?= h($k) ?>"><?= h($f[0]) ?></option><?php endforeach; ?>
             </select>
@@ -505,7 +505,7 @@ function basculerLivreur(valeur) {
 <div class="card" style="margin-top:18px">
   <div class="card-header"><h3><i class="ph ph-link" aria-hidden="true"></i> Essai de croisement OptoPlate et Brique</h3></div>
   <div style="padding:18px">
-    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Prend les plaques modifiées entre deux dates, puis cherche ce qui leur manque dans deux autres appels : OptoPlate par bobine, Brique par VIN. Le bilan montre la part des plaques complétées pour chaque information nécessaire à l'import. Rien n'est enregistré, et le bilan ne contient ni VIN, ni immatriculation, ni nom : vous pouvez le partager.
+    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Prend les plaques modifiées entre deux dates, puis cherche ce qui leur manque dans trois autres appels : OptoPlate par bobine, OptoPlate par n° NSIIV (dossier) et Brique par VIN. Le bilan montre la part des plaques complétées pour chaque information nécessaire à l'import. Rien n'est enregistré, et le bilan ne contient ni VIN, ni immatriculation, ni nom : vous pouvez le partager.
       Commencez par une seule journée ; <?= BC_PLAQUES_MAX ?> plaques au plus. Laissez la page ouverte jusqu'à la fin.</div>
     <form class="rg-croise" onsubmit="croiser(event)">
       <div><label for="xDu">Du</label><input type="date" id="xDu" class="form-control" value="<?= date('Y-m-d', strtotime('-1 day')) ?>" required></div>
@@ -527,7 +527,7 @@ function basculerLivreur(valeur) {
 <script>
 const BRIQUE_SOURCES = <?= json_encode(BRIQUE_SOURCES + ['optoplate_direct' => array_merge(array_keys(OPTOPLATE_CHEMINS), ['chemin'])]) ?>;
 const BRIQUE_PERIODES = <?= json_encode(BRIQUE_PERIODES) ?>;
-const LIBELLES_TYPES = {'periode': 'période', 'consommables/updated': 'consommables modifiés'};
+const LIBELLES_TYPES = {'periode': 'période', 'consommables/updated': 'consommables modifiés', 'numero_nsiiv': 'n° NSIIV'};
 const JSON_AFFICHE_MAX = 200000;   // au-delà, l'écran ne montre que le début
 let dernierJson = '', dernierNom = '';
 
@@ -658,8 +658,10 @@ const INFOS_CROISEMENT = {
   type_plaque:        ['Type de plaque', 'OptoPlate, par bobine'],
   site_id:            ['Id du site', 'OptoPlate, par bobine'],
   site_erp:           ['Site reconnu dans l\'ERP (nom exact)', 'consommables modifiés'],
-  genre:              ['Genre du véhicule', 'Brique, par VIN'],
-  categorie:          ['Genre reconnu (VP, camion, semi, moto)', 'Brique, par VIN'],
+  nsiiv:              ['Véhicule retrouvé par son dossier', 'OptoPlate, par n° NSIIV'],
+  genre_nsiiv:        ['Genre du véhicule', 'OptoPlate, par n° NSIIV'],
+  genre_vin:          ['Genre du véhicule', 'Brique, par VIN'],
+  categorie:          ['Genre reconnu (VP, camion, semi, moto)', 'OptoPlate, sinon Brique'],
   date_desactivation: ['Date de désactivation (déduite)', 'date de mise à jour'],
 };
 let croisement = null;   // jeton de l'essai en cours
@@ -726,17 +728,25 @@ function afficherCroisement(r) {
     return [nom, source, {t: `${nbFr(i.ok)} sur ${nbFr(i.total)}`, c: 'n'},
             {t: `${p} %`, c: 'n ' + (p >= 98 ? 'rg-bon' : p >= 50 ? 'rg-moyen' : 'rg-non')}, i.manque.join(', ') || '—'];
   });
-  lignes.push(['Type et motif de désactivation', r.champs_desact.length ? 'champ(s) reçu(s) : ' + r.champs_desact.join(', ') : 'aucun appel ne les renvoie',
+  lignes.push(['Type et motif de désactivation', r.champs_desact.length ? 'voir « Champs de désactivation »' : 'aucun appel ne les renvoie',
                {t: `${nbFr(r.desactivees)} plaque${r.desactivees > 1 ? 's' : ''} désactivée${r.desactivees > 1 ? 's' : ''}`, c: 'n'},
                r.champs_desact.length ? {t: 'à étudier', c: 'n rg-moyen'} : {t: 'absent', c: 'n rg-non'}, '—']);
   b.appendChild(tableau(['Information', 'Source', 'Plaques', 'Taux', 'Manquants (ex.)'], lignes));
   texte('« Manquants » : jusqu\'à 5 n° de consommable pour lesquels l\'information n\'a pas été trouvée.');
   const im = r.immat.egales + r.immat.differentes;
   if (im) texte(`Immatriculations présentes à la fois dans OptoPlate et Brique : ${nbFr(im)}, dont ${nbFr(r.immat.differentes)} différente${r.immat.differentes > 1 ? 's' : ''}.`);
+  if (r.champs_desact.length) {
+    titre('Champs de désactivation');
+    const remplis = Object.fromEntries(r.desact_remplis);
+    b.appendChild(tableau(['Champ reçu', 'Rempli pour les plaques désactivées'],
+      r.champs_desact.map(c => [c, {t: `${nbFr(remplis[c] || remplis[c.split('[].').pop()] || 0)} sur ${nbFr(r.desactivees)}`, c: 'n'}])));
+  }
+  const gc = r.genres_compares.egaux + r.genres_compares.differents;
+  if (gc) texte(`Genres reconnus à la fois dans OptoPlate et Brique : ${nbFr(gc)}, dont ${nbFr(r.genres_compares.differents)} différent${r.genres_compares.differents > 1 ? 's' : ''}.`);
   if (r.genres.length) {
     titre('Genres de véhicule reçus');
-    b.appendChild(tableau(['Genre renvoyé par Brique', 'Type dans l\'ERP', 'Plaques', 'Séries de consommables'],
-      r.genres.map(g => [g.genre, g.type ? {t: g.type, c: 'rg-bon'} : {t: 'à préciser', c: 'rg-non'}, {t: nbFr(g.plaques), c: 'n'},
+    b.appendChild(tableau(['Genre reçu', 'Source', 'Type dans l\'ERP', 'Plaques', 'Séries de consommables'],
+      r.genres.map(g => [g.genre, g.source, g.type ? {t: g.type, c: 'rg-bon'} : {t: 'à préciser', c: 'rg-non'}, {t: nbFr(g.plaques), c: 'n'},
                          Object.entries(g.series).map(([s, n]) => `${s} : ${nbFr(n)}`).join(', ')])));
   }
   titre('Statuts');
@@ -747,12 +757,12 @@ function afficherCroisement(r) {
   }
   titre('Appels');
   b.appendChild(tableau(['Appel', 'Réponses', 'Rien trouvé', 'Échecs', 'Durée moyenne'],
-    [['bobine', 'OptoPlate, par bobine'], ['vin', 'Brique, par VIN']].map(([k, nom]) => {
+    [['bobine', 'OptoPlate, par bobine'], ['numero_nsiiv', 'OptoPlate, par n° NSIIV'], ['vin', 'Brique, par VIN']].map(([k, nom]) => {
       const a = r.appels[k], n = a.ok + a.absent;
       return [nom, nbFr(a.ok), nbFr(a.absent), nbFr(a.echec), n ? `${nbFr(Math.round(a.ms / n))} ms` : '—'];
     })));
   r.erreurs.forEach(([m, n]) => texte(`Échec (${nbFr(n)} fois) : ${m}`));
-  texte(`Champs reçus. Consommables modifiés : ${r.champs.updated.join(', ')}. Par bobine : ${r.champs.bobine.join(', ') || 'aucun'}. Par VIN : ${r.champs.vin.join(', ') || 'aucun'}.`);
+  texte(`Champs reçus. Consommables modifiés : ${r.champs.updated.join(', ')}. Par bobine : ${r.champs.bobine.join(', ') || 'aucun'}. Par n° NSIIV : ${r.champs.numero_nsiiv.join(', ') || 'aucun'}. Par VIN : ${r.champs.vin.join(', ') || 'aucun'}.`);
 }
 </script>
 

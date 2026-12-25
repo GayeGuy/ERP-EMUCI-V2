@@ -8,7 +8,9 @@
 //    1. consommables/updated            → plaque, bobine, VIN ;
 //    2. optoplate/bobine/{rollId}       → immatriculation, type de plaque,
 //                                         id du site, statut exact ;
-//    3. brique/vin/{vin}                → genre du véhicule.
+//    3. optoplate/numero_nsiiv/{n°}     → véhicule du dossier : genre, et
+//                                         détail de désactivation s'il y est ;
+//    4. brique/vin/{vin}                → genre du véhicule.
 //
 //  Lecture seule : rien n'est écrit en base. L'avancement est gardé en
 //  session le temps de l'essai (sans nom de client), puis effacé.
@@ -48,6 +50,48 @@ function bc_type_vehicule(?string $genre): ?string {
     return $t === 'AUTRE' ? null : $t;
 }
 
+/**
+ * Valeurs simples d'une réponse, à toute profondeur (6 niveaux au plus) :
+ * [chemin => valeur], « vehicles[].genre.label » pour une liste d'objets.
+ * Une seule valeur gardée par chemin, la première qui n'est pas vide.
+ */
+function bc_aplatir(array $l, string $prefixe = '', int $niveau = 0): array {
+    $r = [];
+    foreach ($l as $k => $v) {
+        $chemin = is_int($k) ? $prefixe . '[]' : ($prefixe === '' ? $k : "$prefixe.$k");
+        if (is_array($v)) {
+            if ($niveau < 6) foreach (bc_aplatir($v, $chemin, $niveau + 1) as $c => $x) $r[$c] ??= $x;
+        } else {
+            $r[$chemin] ??= bc_txt($v);
+        }
+    }
+    return $r;
+}
+
+/** Noms des champs de désactivation remplis (type, motif, date…) d'une plaque ; jamais leur valeur. */
+function bc_champs_desactivation(array $champs, bool $remplis = true): array {
+    $r = [];
+    foreach ($champs as $c => $v)
+        if ((!$remplis || $v !== null) && preg_match('/d[ée]s?activ|disab|motif|reason|broken/iu', $c) && !preg_match('/rejet/i', $c)) $r[] = $c;
+    return $r;
+}
+
+/**
+ * Genre du véhicule dans une réponse dont le format n'est pas documenté :
+ * champ nommé genre, catégorie ou type de véhicule, en texte ou en objet
+ * « libellé + id ». Un libellé que l'ERP reconnaît l'emporte.
+ */
+function bc_genre(array $vehicule): ?string {
+    $trouve = null;
+    foreach (bc_aplatir($vehicule) as $c => $v) {
+        if ($v === null || !preg_match('/genre|cat[ée]gor|vehicle_?type|type_?(de_?)?v[ée]hicule/iu', $c)) continue;
+        if (preg_match('/dossier|plaque|plate|consumable|consommable|(^|[._])id$/i', $c) || preg_match('/[a-z]Id$/', $c)) continue;
+        if (bc_type_vehicule($v) !== null) return $v;
+        $trouve ??= $v;
+    }
+    return $trouve;
+}
+
 /** Plaques de la réponse « consommables modifiés », indexées par n° de consommable. */
 function bc_plaques(array $lignes): array {
     $r = [];
@@ -63,6 +107,7 @@ function bc_plaques(array $lignes): array {
             'site'    => bc_champ($l, 'installationSiteName') ?? bc_champ($l, 'site'),
             'pose'    => bc_champ($l, 'installationDate'),
             'maj'     => bc_champ($l, 'updatedOn'),
+            'desact'  => bc_champs_desactivation(bc_aplatir($l)),
         ];
     }
     return $r;
@@ -87,7 +132,40 @@ function bc_completer_bobine(array &$plaques, string $bobine, array $lignes): vo
         $plaques[$id]['site_id']     = bc_champ($l, 'site');
         $plaques[$id]['immat']       = $veh ? bc_champ($veh, 'immat') : null;
         $plaques[$id]['type_plaque'] = $veh ? bc_champ($veh, 'typePlaque') : null;
+        $plaques[$id]['desact']      = array_merge($plaques[$id]['desact'], bc_champs_desactivation(bc_aplatir($l)));
     }
+}
+
+/**
+ * Complète $plaques (celles du dossier $dossier) avec la réponse
+ * optoplate/numero_nsiiv : genre du véhicule de même VIN, et champs de
+ * désactivation des consommables joints, où qu'ils soient dans la réponse.
+ */
+function bc_completer_dossier(array &$plaques, string $dossier, array $lignes): void {
+    $lignes = array_values(array_filter($lignes, 'is_array'));
+    foreach ($plaques as $id => &$p) {
+        if ($p['dossier'] !== $dossier) continue;
+        $meme = array_values(array_filter($lignes, fn($l) => bc_champ($l, 'vin') !== null && bc_champ($l, 'vin') === $p['vin']));
+        // Aucun VIN dans la réponse : un seul véhicule, c'est le bon.
+        $veh = $meme[0] ?? (count($lignes) === 1 && bc_champ($lignes[0], 'vin') === null ? $lignes[0] : null);
+        if ($veh === null) continue;
+        $p['nsiiv'] = true;
+        $p['genre'] = bc_genre($veh);
+        foreach (bc_consommables($veh) as $c)
+            if (in_array((string)$id, array_map('bc_txt', array_filter($c, 'is_scalar')), true))
+                $p['desact'] = array_merge($p['desact'], bc_champs_desactivation(bc_aplatir($c)));
+    }
+}
+
+/** Objets des listes imbriquées d'un véhicule (ses consommables, quel que soit le nom du champ). */
+function bc_consommables(array $l): array {
+    $r = [];
+    foreach ($l as $v) {
+        if (!is_array($v)) continue;
+        if (array_is_list($v)) foreach ($v as $x) { if (is_array($x)) $r[] = $x; }
+        else $r = array_merge($r, bc_consommables($v));
+    }
+    return $r;
 }
 
 /**
@@ -121,17 +199,19 @@ function bc_demarrer(string $du, string $au, string $format): array {
 
     $bobines = array_values(array_unique(array_filter(array_column($plaques, 'bobine'), fn($v) => $v !== null)));
     $vins    = array_values(array_unique(array_filter(array_column($plaques, 'vin'), fn($v) => $v !== null)));
+    $dossiers = array_values(array_unique(array_filter(array_column($plaques, 'dossier'), fn($v) => $v !== null)));
     $_SESSION[BC_SESSION] = [
         'jeton'   => bin2hex(random_bytes(8)),
         'periode' => "$du au $au",
         'lignes'  => count($lignes),
         'plaques' => $plaques,
         'vins'    => [],
-        'file'    => array_merge(array_map(fn($b) => ['bobine', $b], $bobines), array_map(fn($v) => ['vin', $v], $vins)),
+        'file'    => array_merge(array_map(fn($b) => ['bobine', $b], $bobines), array_map(fn($d) => ['numero_nsiiv', $d], $dossiers),
+                                 array_map(fn($v) => ['vin', $v], $vins)),
         'fait'    => 0,
         'nb'      => ['bobines' => count($bobines), 'vins' => count($vins)],
-        'champs'  => ['updated' => brique_resume($r['donnees'])['champs'], 'bobine' => [], 'vin' => []],
-        'appels'  => ['bobine' => ['ok' => 0, 'absent' => 0, 'echec' => 0, 'ms' => 0], 'vin' => ['ok' => 0, 'absent' => 0, 'echec' => 0, 'ms' => 0]],
+        'champs'  => ['updated' => bc_noms_champs($lignes), 'bobine' => [], 'numero_nsiiv' => [], 'vin' => []],
+        'appels'  => array_fill_keys(['bobine', 'numero_nsiiv', 'vin'], ['ok' => 0, 'absent' => 0, 'echec' => 0, 'ms' => 0]),
         'erreurs' => [],
         'suite'   => 0,
     ];
@@ -158,13 +238,14 @@ function bc_avancer(string $jeton): array {
         [$type, $valeur] = $e['file'][$e['fait']++];
         $a = &$e['appels'][$type];
         try {
-            $r = brique_lire($type === 'bobine' ? 'optoplate' : 'brique', $type . '/' . rawurlencode($valeur), [], BC_DELAI_MAX);
+            $r = brique_lire($type === 'vin' ? 'brique' : 'optoplate', $type . '/' . rawurlencode($valeur), [], BC_DELAI_MAX);
             $e['suite'] = 0;
             $a['ms'] += $r['duree_ms'];
-            $lignes = $r['trouve'] && is_array($r['donnees']) ? (brique_liste($r['donnees']) ?? [$r['donnees']]) : [];
+            $lignes = $r['trouve'] ? bc_lignes($r['donnees']) : [];
             $a[$lignes ? 'ok' : 'absent']++;
-            $e['champs'][$type] = array_values(array_unique(array_merge($e['champs'][$type], brique_resume($lignes)['champs'], bc_champs_vehicules($lignes))));
+            $e['champs'][$type] = array_values(array_unique(array_merge($e['champs'][$type], bc_noms_champs($lignes))));
             if ($type === 'bobine') bc_completer_bobine($e['plaques'], $valeur, $lignes);
+            elseif ($type === 'numero_nsiiv') bc_completer_dossier($e['plaques'], $valeur, $lignes);
             elseif ($lignes) {
                 $dossiers = array_column(array_filter($e['plaques'], fn($p) => $p['vin'] === $valeur), 'dossier');
                 $e['vins'][$valeur] = bc_vehicule($lignes, array_filter($dossiers));
@@ -189,13 +270,18 @@ function bc_avancer(string $jeton): array {
     return $r;
 }
 
-/** Champs des véhicules imbriqués dans les lignes d'une bobine : « vehicles.immat »… */
-function bc_champs_vehicules(array $lignes): array {
+/** Lignes d'une réponse ; un véhicule seul (objet avec un VIN) est une ligne, pas la liste de ses plaques. */
+function bc_lignes(mixed $d): array {
+    if (!is_array($d) || $d === []) return [];
+    if (!array_is_list($d) && bc_champ($d, 'vin') !== null) return [$d];
+    return brique_liste($d) ?? [$d];
+}
+
+/** Noms des champs reçus, imbriqués compris : « vehicles[].immat »… */
+function bc_noms_champs(array $lignes): array {
     $r = [];
-    foreach ($lignes as $l)
-        foreach (is_array($l['vehicles'] ?? null) ? $l['vehicles'] : [] as $v)
-            if (is_array($v)) foreach (array_keys($v) as $k) $r["vehicles.$k"] = true;
-    return array_keys($r);
+    foreach ($lignes as $l) if (is_array($l)) $r += bc_aplatir($l);
+    return array_map('strval', array_keys($r));
 }
 
 /** Bobines de la liste qui existent dans l'ERP : [numéro => true]. */
@@ -222,10 +308,15 @@ function bc_resume(array $e, array $sites, array $bobines_erp): array {
         elseif (count($infos[$cle]['manque']) < 5) $infos[$cle]['manque'][] = $id;
     };
     $genres = []; $statuts = []; $sites_inconnus = []; $immat = ['egales' => 0, 'differentes' => 0]; $desactivees = 0;
+    $genres_compares = ['egaux' => 0, 'differents' => 0]; $desact_remplis = [];
     foreach ($e['plaques'] as $id => $p) {
         $id     = (string)$id;
         $v      = $p['vin'] !== null ? ($e['vins'][$p['vin']] ?? null) : null;
-        $genre  = $v['genre'] ?? null;
+        $genre_vin   = $v['genre'] ?? null;
+        $genre_nsiiv = $p['genre'] ?? null;
+        // OptoPlate d'abord, sauf si seul le genre de Brique est reconnu.
+        $source = $genre_nsiiv !== null && (bc_type_vehicule($genre_nsiiv) !== null || bc_type_vehicule($genre_vin) === null) ? 'OptoPlate' : 'Brique';
+        $genre  = $source === 'OptoPlate' ? $genre_nsiiv : $genre_vin;
         $statut = $p['statut'] ?? null;
         $lib    = mb_strtolower((string)$p['libelle']);
         $noter('bobine', $p['bobine'] !== null, $id);
@@ -239,22 +330,28 @@ function bc_resume(array $e, array $sites, array $bobines_erp): array {
         $connu = $p['site'] !== null && isset($noms_sites[mb_strtolower($p['site'])]);
         $noter('site_erp', $connu, $id);
         if (!$connu && $p['site'] !== null) $sites_inconnus[$p['site']] = ($sites_inconnus[$p['site']] ?? 0) + 1;
-        $noter('genre', $genre !== null, $id);
+        $noter('nsiiv', !empty($p['nsiiv']), $id);
+        $noter('genre_nsiiv', $genre_nsiiv !== null, $id);
+        $noter('genre_vin', $genre_vin !== null, $id);
+        if (bc_type_vehicule($genre_nsiiv) !== null && bc_type_vehicule($genre_vin) !== null)
+            $genres_compares[bc_type_vehicule($genre_nsiiv) === bc_type_vehicule($genre_vin) ? 'egaux' : 'differents']++;
         $noter('categorie', bc_type_vehicule($genre) !== null, $id);
         if (str_starts_with($lib, 'pos')) $noter('pose', $p['pose'] !== null, $id);
         $noter('impression', $p['pose'] !== null || $p['maj'] !== null, $id);
         if ($statut === 'declared_broken' || str_starts_with($lib, 'désactiv')) {
             $desactivees++;
             $noter('date_desactivation', $p['maj'] !== null, $id);
+            foreach (array_unique($p['desact']) as $c) $desact_remplis[$c] = ($desact_remplis[$c] ?? 0) + 1;
         }
         if (($p['immat'] ?? null) !== null && ($v['immat'] ?? null) !== null)
             $immat[mb_strtoupper($p['immat']) === mb_strtoupper($v['immat']) ? 'egales' : 'differentes']++;
         $statuts[($p['libelle'] ?? '(vide)') . ' → ' . ($statut ?? '(inconnu)')] = ($statuts[($p['libelle'] ?? '(vide)') . ' → ' . ($statut ?? '(inconnu)')] ?? 0) + 1;
         if ($genre !== null) {
-            $genres[$genre] ??= ['genre' => $genre, 'type' => bc_type_vehicule($genre), 'plaques' => 0, 'series' => []];
-            $genres[$genre]['plaques']++;
+            $k = "$source|$genre";
+            $genres[$k] ??= ['genre' => $genre, 'source' => $source, 'type' => bc_type_vehicule($genre), 'plaques' => 0, 'series' => []];
+            $genres[$k]['plaques']++;
             $s = strtoupper($id[0]);   // 1re lettre du consommable : type du PMMA (A, B, C, D)
-            $genres[$genre]['series'][$s] = ($genres[$genre]['series'][$s] ?? 0) + 1;
+            $genres[$k]['series'][$s] = ($genres[$k]['series'][$s] ?? 0) + 1;
         }
     }
     foreach ($genres as &$g) ksort($g['series']);
@@ -263,14 +360,17 @@ function bc_resume(array $e, array $sites, array $bobines_erp): array {
     arsort($statuts);
     arsort($sites_inconnus);
 
-    // Un champ de désactivation apparaîtrait ici le jour où l'API l'ajoute.
-    $tous = array_merge(...array_values($e['champs']));
+    // Champs de désactivation reçus, remplis ou non : c'est ce qui manque pour
+    // remplacer l'import du fichier OptoPlate.
+    $tous = array_fill_keys(array_merge(...array_values($e['champs'])), null);
     return [
         'periode'        => $e['periode'],
         'lignes'         => $e['lignes'],
         'plaques'        => count($e['plaques']),
         'desactivees'    => $desactivees,
-        'champs_desact'  => array_values(array_unique(array_filter($tous, fn($c) => (bool)preg_match('/d[ée]?s?activ|disable|deactiv|motif|reason/iu', $c) && strcasecmp($c, 'motifrejet') !== 0))),
+        'champs_desact'  => bc_champs_desactivation($tous, false),
+        'desact_remplis' => array_map(fn($k, $n) => [(string)$k, $n], array_keys($desact_remplis), $desact_remplis),
+        'genres_compares' => $genres_compares,
         'infos'          => $infos,
         'genres'         => $genres,
         'statuts'        => array_map(fn($k, $n) => [$k, $n], array_keys($statuts), $statuts),
