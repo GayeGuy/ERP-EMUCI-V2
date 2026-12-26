@@ -14,6 +14,7 @@ require_once __DIR__ . '/../../includes/helpers.php';
 require_once __DIR__ . '/../../includes/notifications.php';
 require_once __DIR__ . '/../../includes/optoplate_direct.php';
 require_once __DIR__ . '/../../includes/brique_croisement.php';
+require_once __DIR__ . '/../../includes/brique_stock.php';
 require_once __DIR__ . '/../../includes/commande_flux.php';
 
 require_auth();
@@ -154,6 +155,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && is_ajax()) {
         unset($_SESSION[BC_SESSION]);
         json_response(true, 'Essai arrêté.');
     }
+    // ── Comparaison du stock de bobines avec Optotrace : même déroulement
+    if ($action === 'stock_debut') {
+        try { $r = bs_demarrer((int)($_POST['site_id'] ?? 0), (string)($_POST['portee'] ?? '')); }
+        catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        audit_log($user['id'], 'READ', 'app_parametres', 0, 'Essai de comparaison du stock avec Optotrace : ' . $_SESSION[BS_SESSION]['site']['nom']);
+        json_response(true, '', $r);
+    }
+    if ($action === 'stock_suite') {
+        ini_set('memory_limit', '256M');
+        try { $r = bs_avancer((string)($_POST['jeton'] ?? '')); }
+        catch (BriqueErreur $e) { json_response(false, $e->getMessage()); }
+        json_response(true, '', $r);
+    }
+    if ($action === 'stock_stop') {
+        unset($_SESSION[BS_SESSION]);
+        json_response(true, 'Comparaison arrêtée.');
+    }
     // ── OptoPlate en direct : enregistrer
     if ($action === 'opto_enregistrer') {
         $url   = rtrim(trim((string)($_POST['url'] ?? '')), '/');
@@ -282,8 +300,9 @@ include __DIR__ . '/../../templates/header.php';
 .rg-table th{font-size:12px;color:var(--muted);font-weight:700}
 .rg-table td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 .rg-bon{color:#065f46;font-weight:700}.rg-moyen{color:#92400e;font-weight:700}.rg-non{color:#991b1b;font-weight:700}
-#croiseBilan h4{margin:20px 0 0;font-size:14px;color:var(--navy)}
-#croiseBilan .rg-defile{overflow-x:auto}
+#croiseBilan h4,#stockBilan h4{margin:20px 0 0;font-size:14px;color:var(--navy)}
+#croiseBilan .rg-defile,#stockBilan .rg-defile{overflow-x:auto}
+#stockBilan summary{cursor:pointer;margin-top:18px;font-size:13.5px;font-weight:700;color:var(--navy)}
 .rg-champs{margin-top:10px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 </style>
 
@@ -522,6 +541,33 @@ function basculerLivreur(valeur) {
     <div id="croiseBilan" hidden></div>
   </div>
 </div>
+
+<div class="card" style="margin-top:18px">
+  <div class="card-header"><h3><i class="ph ph-scales" aria-hidden="true"></i> Essai de comparaison du stock de bobines</h3></div>
+  <div style="padding:18px">
+    <div class="rg-aide" style="margin:0 0 12px;max-width:80ch">Compare les films restants de l'ERP à ceux d'Optotrace, bobine par bobine, au moment où vous lancez l'essai : Optotrace ne donne pas le stock d'une date passée. Les bobines vues sur ce site dans OptoPlate depuis <?= BS_JOURS ?> jours sont ajoutées, même absentes de l'ERP. Aucun stock n'est modifié et aucun point n'est validé. Laissez la page ouverte jusqu'à la fin.</div>
+    <form class="rg-croise" onsubmit="comparerStock(event)">
+      <div><label for="kSite">Site</label>
+        <select id="kSite" class="form-control" required>
+          <option value="">Choisir un site</option>
+          <?php foreach (db_fetch_all("SELECT s.id, s.nom, (SELECT COUNT(*) FROM op_bobines b WHERE b.site_id=s.id AND b.statut IN ('en_cours','en_stock')) AS nb
+                                        FROM sites s WHERE s.actif=1 ORDER BY s.nom") as $s): ?>
+          <option value="<?= (int)$s['id'] ?>"><?= h($s['nom']) ?> (<?= fmt_number((float)$s['nb']) ?> bobine<?= $s['nb'] > 1 ? 's' : '' ?>)</option>
+          <?php endforeach; ?>
+        </select></div>
+      <div><label for="kPortee">Bobines</label>
+        <select id="kPortee" class="form-control">
+          <option value="recentes">Utilisées depuis <?= BS_JOURS ?> jours</option>
+          <option value="toutes">Toutes celles du site</option>
+        </select></div>
+      <button type="submit" class="btn btn-primary" id="kBtn"><i class="ph ph-scales" aria-hidden="true"></i> Comparer le stock</button>
+      <button type="button" class="btn btn-secondary" id="kStop" onclick="arreterStock()" hidden><i class="ph ph-stop" aria-hidden="true"></i> Arrêter</button>
+      <progress id="kBarre" value="0" max="1" hidden aria-label="Avancement de la comparaison"></progress>
+    </form>
+    <div id="resStock" class="rg-res" role="status" aria-live="polite"></div>
+    <div id="stockBilan" hidden></div>
+  </div>
+</div>
 <?php endif; ?>
 
 <script>
@@ -707,7 +753,10 @@ function tableau(titres, lignes) {
     const tr = parent.insertRow();
     cellules.forEach(c => {
       const td = document.createElement(balise);
-      if (c && typeof c === 'object') { td.textContent = c.t; td.className = c.c; } else td.textContent = c;
+      // Texte dans un seul élément : sur téléphone la cellule est en flex, et
+      // l'iPhone y transforme les numéros en liens, qui se mettaient en colonnes.
+      const texte = document.createElement('span'); td.appendChild(texte);
+      if (c && typeof c === 'object') { texte.textContent = c.t; td.className = c.c; } else texte.textContent = c;
       if (balise === 'th') td.scope = 'col';
       tr.appendChild(td);
     });
@@ -763,6 +812,81 @@ function afficherCroisement(r) {
     })));
   r.erreurs.forEach(([m, n]) => texte(`Échec (${nbFr(n)} fois) : ${m}`));
   texte(`Champs reçus. Consommables modifiés : ${r.champs.updated.join(', ')}. Par bobine : ${r.champs.bobine.join(', ') || 'aucun'}. Par n° NSIIV : ${r.champs.numero_nsiiv.join(', ') || 'aucun'}. Par VIN : ${r.champs.vin.join(', ') || 'aucun'}.`);
+}
+
+// ── Essai de comparaison du stock de bobines ────────────────
+let stockEnCours = null;   // jeton de l'essai en cours
+function finStock() {
+  stockEnCours = null;
+  document.getElementById('kBtn').disabled = false;
+  document.getElementById('kStop').hidden = document.getElementById('kBarre').hidden = true;
+}
+async function comparerStock(e) {
+  e.preventDefault();
+  const barre = document.getElementById('kBarre'), bilan = document.getElementById('stockBilan');
+  document.getElementById('kBtn').disabled = true; bilan.hidden = true;
+  resultat('resStock', {success: true, message: 'Préparation…'});
+  let d = await appel({action: 'stock_debut', site_id: document.getElementById('kSite').value, portee: document.getElementById('kPortee').value});
+  if (!d.success) { finStock(); resultat('resStock', d); return; }
+  const jeton = stockEnCours = d.data.jeton, t0 = Date.now();
+  let tBobines = null;
+  document.getElementById('kStop').hidden = barre.hidden = false;
+  while (!d.data.resume) {
+    const x = d.data;
+    barre.max = Math.max(1, x.total); barre.value = x.fait;
+    let message = `Recherche des bobines utilisées : ${nbFr(x.fait)} jour${x.fait > 1 ? 's' : ''} sur ${nbFr(x.total)}…`;
+    if (x.phase === 'bobines') {
+      tBobines ??= {t: Date.now(), fait: x.fait};
+      const n = x.fait - tBobines.fait, reste = n ? Math.round((Date.now() - tBobines.t) / n * (x.total - x.fait) / 1000) : null;
+      message = `${nbFr(x.fait)} bobine${x.fait > 1 ? 's' : ''} sur ${nbFr(x.total)}`
+        + (reste === null ? '…' : reste > 90 ? `, encore ${Math.ceil(reste / 60)} min environ.` : `, encore ${reste} s environ.`);
+    }
+    resultat('resStock', {success: true, message});
+    d = await appel({action: 'stock_suite', jeton});
+    if (stockEnCours !== jeton) return;          // arrêté entre-temps
+    if (!d.success) { finStock(); resultat('resStock', d); return; }
+    if (!d.data.resume) await new Promise(r => setTimeout(r, 300));   // laisse passer les autres utilisateurs
+    if (stockEnCours !== jeton) return;
+  }
+  finStock();
+  resultat('resStock', {success: true, message: `Comparaison terminée en ${nbFr(Math.max(1, Math.round((Date.now() - t0) / 1000)))} s.`});
+  afficherStock(d.data.resume);
+}
+async function arreterStock() {
+  finStock();
+  resultat('resStock', await appel({action: 'stock_stop'}));
+}
+function afficherStock(r) {
+  const b = document.getElementById('stockBilan'); b.replaceChildren(); b.hidden = false;
+  const titre = t => { const h = document.createElement('h4'); h.textContent = t; b.appendChild(h); };
+  const texte = t => { const p = document.createElement('div'); p.className = 'rg-champs'; p.textContent = t; b.appendChild(p); };
+  const n = k => r.etats[k] || 0, pl = (x, un, des) => `${nbFr(x)} ${x > 1 ? des : un}`;
+  titre(`${r.site}, le ${r.heure}`);
+  if (!r.lignes.length) {
+    texte(r.portee === 'toutes' ? 'Aucune bobine active sur ce site.' : `Aucune bobine utilisée sur ce site depuis ${r.jours} jours. Essayez « Toutes celles du site ».`);
+  } else {
+    texte([pl(n('egal'), 'bobine sans écart', 'bobines sans écart'), pl(n('ecart'), 'avec écart', 'avec écart'),
+      n('absente_optotrace') && pl(n('absente_optotrace'), 'inconnue d\'Optotrace', 'inconnues d\'Optotrace'),
+      n('absente_erp') + n('inconnue') && pl(n('absente_erp') + n('inconnue'), 'absente de l\'ERP', 'absentes de l\'ERP'),
+      n('illisible') + n('echec') && pl(n('illisible') + n('echec'), 'non comparée', 'non comparées')].filter(Boolean).join(', ') + '.');
+    const ligne = l => [l.numero + (l.type ? ` (${l.type})` : ''),
+      {t: l.stock_erp === null ? '—' : nbFr(l.stock_erp), c: 'n'}, {t: l.stock_api === null ? '—' : nbFr(l.stock_api), c: 'n'},
+      l.ecart === null ? {t: '—', c: 'n'} : {t: (l.ecart > 0 ? '+' : l.ecart < 0 ? '−' : '') + nbFr(Math.abs(l.ecart)), c: 'n ' + (l.ecart ? 'rg-non' : 'rg-bon')},
+      l.dernier ? `${l.dernier} (${l.source})` : '—', l.notes.join('. ') || '—'];
+    const titres = ['Bobine', 'Stock ERP', 'Stock Optotrace', 'Écart', 'Dernière utilisation', 'À savoir'];
+    // Sans écart et sans remarque : replié, pour ne montrer que ce qui demande un regard.
+    const calmes = r.lignes.filter(l => l.etat === 'egal' && !l.notes.length), autres = r.lignes.filter(l => !calmes.includes(l));
+    if (autres.length) { titre('À regarder'); b.appendChild(tableau(titres, autres.map(ligne))); }
+    if (calmes.length) {
+      const d = document.createElement('details'), s = document.createElement('summary');
+      s.textContent = pl(calmes.length, 'bobine sans écart ni remarque', 'bobines sans écart ni remarque'); d.open = !autres.length;
+      d.append(s, tableau(titres, calmes.map(ligne))); b.appendChild(d);
+    }
+    texte('Écart : stock de l\'ERP moins stock d\'Optotrace. Positif, Optotrace a retiré des films que l\'ERP n\'a pas encore retirés ; négatif, l\'inverse.');
+    texte('Dernière utilisation : dernière plaque connue d\'OptoPlate (pose, sinon mise à jour), ou dernier point journalier s\'il est plus récent.');
+  }
+  if (r.jours_lus < r.jours) texte(`OptoPlate n'a répondu que pour ${nbFr(r.jours_lus)} jour${r.jours_lus > 1 ? 's' : ''} sur ${nbFr(r.jours)} : une bobine absente de l'ERP a pu passer inaperçue.`);
+  r.erreurs.forEach(([m, x]) => texte(`Échec (${nbFr(x)} fois) : ${m}`));
 }
 </script>
 
