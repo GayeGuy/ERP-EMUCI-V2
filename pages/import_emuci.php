@@ -27,27 +27,6 @@ $sites_list = db_fetch_all("SELECT id, nom, nom_emuci FROM sites WHERE actif=1 O
 // ============================================================
 // FONCTIONS HELPERS
 // ============================================================
-function trouver_site_id(string $nom_emuci, array $sites): ?int {
-    if (!$nom_emuci) return null;
-    $nom = trim(strtolower($nom_emuci));
-
-    // 1. Correspondance exacte sur nom_emuci (mapping défini par l'admin)
-    foreach ($sites as $s) {
-        if (!empty($s['nom_emuci']) && strtolower(trim($s['nom_emuci'])) === $nom)
-            return (int)$s['id'];
-    }
-    // 2. Correspondance exacte sur nom ERP EMUCI
-    foreach ($sites as $s) {
-        if (strtolower(trim($s['nom'])) === $nom) return (int)$s['id'];
-    }
-    // 3. Correspondance partielle sur nom ERP EMUCI (fallback)
-    foreach ($sites as $s) {
-        if (str_contains(strtolower($s['nom']), $nom) || str_contains($nom, strtolower($s['nom'])))
-            return (int)$s['id'];
-    }
-    return null;
-}
-
 // Convertit une date au format européen (JJ/MM/AAAA, heure optionnelle) — celui des
 // exports OptoPlate/OptoTrace — vers le format ISO attendu par PostgreSQL. Sans cette
 // conversion, PostgreSQL interprète le séparateur "/" selon son propre DateStyle

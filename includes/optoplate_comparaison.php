@@ -38,6 +38,32 @@ function op_desactivations_vehicules(array $poses, string $jusqua): array {
     return $lignes;
 }
 
+/**
+ * Site de l'ERP auquel un nom de site OptoPlate / OptoTrace est rattaché :
+ * règle de l'import, dans l'ordre nom EMUCI, nom exact, nom approchant.
+ * $sites : lignes id, nom, nom_emuci.
+ */
+function trouver_site_id(string $nom_emuci, array $sites): ?int {
+    if (!$nom_emuci) return null;
+    $nom = trim(strtolower($nom_emuci));
+
+    // 1. Correspondance exacte sur nom_emuci (mapping défini par l'admin)
+    foreach ($sites as $s) {
+        if (!empty($s['nom_emuci']) && strtolower(trim($s['nom_emuci'])) === $nom)
+            return (int)$s['id'];
+    }
+    // 2. Correspondance exacte sur nom ERP EMUCI
+    foreach ($sites as $s) {
+        if (strtolower(trim($s['nom'])) === $nom) return (int)$s['id'];
+    }
+    // 3. Correspondance partielle sur nom ERP EMUCI (fallback)
+    foreach ($sites as $s) {
+        if (str_contains(strtolower($s['nom']), $nom) || str_contains($nom, strtolower($s['nom'])))
+            return (int)$s['id'];
+    }
+    return null;
+}
+
 /** Catégorie OptoPlate brute → type de véhicule du point journalier. */
 function op_categorie_vers_type(?string $categorie): string {
     $c = mb_strtolower(trim((string)$categorie));

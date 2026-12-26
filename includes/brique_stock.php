@@ -26,9 +26,11 @@ const BS_SESSION      = 'brique_stock';
 const BS_JOURS        = 15;   // jours relus dans OptoPlate et dans les points
 const BS_JOURS_ECHECS = 2;    // échecs de suite avant de renoncer à cette relecture
 
-/** Nom de site comparable d'un système à l'autre. */
-function bs_cle_site(?string $nom): string {
-    return mb_strtolower(trim(preg_replace('/\s+/u', ' ', (string)$nom)));
+/** Site de l'ERP auquel ce nom de site est rattaché : même règle que l'import OptoPlate. */
+function bs_site_id(?string $nom): ?int {
+    static $sites = null;
+    $sites ??= db_fetch_all("SELECT id, nom, nom_emuci FROM sites WHERE actif=1 ORDER BY nom");
+    return $nom === null ? null : trouver_site_id($nom, $sites);
 }
 
 /** Date et heure d'une réponse d'API (avec fuseau) en heure locale, ou null. */
@@ -40,7 +42,7 @@ function bs_date(?string $v): ?string {
 
 /**
  * Relève dans $vues les bobines d'une réponse « consommables modifiés » :
- * [n° => ['dernier' => date|null, 'sites' => [clé du site => true]]].
+ * [n° => ['dernier' => date|null, 'sites' => [nom du site => true]]].
  * La date est celle de la pose, sinon celle de la mise à jour (plaque
  * imprimée mais pas posée) : l'API ne donne pas la date d'impression.
  */
@@ -50,8 +52,8 @@ function bs_relever(array &$vues, array $lignes): void {
         $vues[$n] ??= ['dernier' => null, 'sites' => []];
         $d = bs_date(bc_champ($l, 'installationDate') ?? bc_champ($l, 'updatedOn'));
         if ($d !== null && $d > (string)$vues[$n]['dernier']) $vues[$n]['dernier'] = $d;
-        $site = bs_cle_site(bc_champ($l, 'installationSiteName') ?? bc_champ($l, 'site'));
-        if ($site !== '') $vues[$n]['sites'][$site] = true;
+        $site = bc_champ($l, 'installationSiteName') ?? bc_champ($l, 'site');
+        if ($site !== null) $vues[$n]['sites'][$site] = true;
     }
 }
 
@@ -60,17 +62,17 @@ function bs_demarrer(int $site_id, string $portee): array {
     unset($_SESSION[BS_SESSION]);
     if (($pb = brique_indisponible()) !== null) throw new BriqueErreur($pb);
     if (!in_array($portee, ['recentes', 'toutes'], true)) throw new BriqueErreur('Choix des bobines inconnu.');
-    $site = db_fetch_one("SELECT id, nom, nom_emuci FROM sites WHERE id=? AND actif=1", [$site_id]);
+    $site = db_fetch_one("SELECT id, nom FROM sites WHERE id=? AND actif=1", [$site_id]);
     if (!$site) throw new BriqueErreur('Choisissez un site.');
     $jours = [];
     for ($i = 0; $i < BS_JOURS; $i++) $jours[] = date('Y-m-d', strtotime("-$i day"));
     $_SESSION[BS_SESSION] = [
         'jeton'   => bin2hex(random_bytes(8)),
-        'site'    => ['id' => (int)$site['id'], 'nom' => $site['nom'],
-                      'cles' => array_values(array_unique(array_filter([bs_cle_site($site['nom_emuci']), bs_cle_site($site['nom'])])))],
+        'site'    => ['id' => (int)$site['id'], 'nom' => $site['nom']],
         'portee'  => $portee,
         'jours'   => $jours, 'jours_lus' => 0, 'jours_faits' => 0,
         'vues'    => [],
+        'sites_vus' => [],          // sites où OptoPlate a vu des bobines
         'bobines' => null,          // connue après la relecture des jours
         'fait'    => 0,
         'lignes'  => [],
@@ -89,9 +91,18 @@ function bs_avancement(): array {
             'fini'  => !$liste && $e['fait'] >= count($e['bobines'])];
 }
 
+/** Sites où OptoPlate a vu des bobines : [nom OptoPlate, site de l'ERP ou null, nombre de bobines]. */
+function bs_sites_vus(array $vues): array {
+    $nb = [];
+    foreach ($vues as $v) foreach (array_keys($v['sites']) as $s) $nb[$s] = ($nb[$s] ?? 0) + 1;
+    arsort($nb);
+    $noms = array_column(db_fetch_all("SELECT id, nom FROM sites"), 'nom', 'id');
+    return array_map(fn($s, $n) => [(string)$s, $noms[bs_site_id((string)$s) ?? 0] ?? null, $n], array_keys($nb), $nb);
+}
+
 /** Numéros des bobines à comparer, les plus récemment utilisées d'abord. */
 function bs_choisir_bobines(array $site, string $portee, array $vues): array {
-    $ici    = array_filter($vues, fn($v) => (bool)array_intersect($site['cles'], array_keys($v['sites'])));
+    $ici    = array_filter($vues, fn($v) => in_array($site['id'], array_map(fn($s) => bs_site_id((string)$s), array_keys($v['sites'])), true));
     $depuis = date('Y-m-d', strtotime('-' . (BS_JOURS - 1) . ' day'));
     $points = array_column(db_fetch_all(
         "SELECT b.numero, MAX(p.date_point) AS jour
@@ -117,7 +128,7 @@ function bs_bobine_erp(string $numero): ?array {
               JOIN op_points_journaliers p ON p.id = f.point_id
              WHERE f.bobine_id = b.id AND p.stock_deduit = 0 AND p.statut <> 'rejete')" : '0';
     return db_fetch_one(
-        "SELECT b.films_restants, b.qte_initiale, b.type_code, b.format, b.statut, b.site_id, s.nom AS site, s.nom_emuci,
+        "SELECT b.films_restants, b.qte_initiale, b.type_code, b.format, b.statut, b.site_id, s.nom AS site,
                 $attente AS en_attente,
                 (SELECT MAX(p.date_point) FROM op_films_utilises f JOIN op_points_journaliers p ON p.id = f.point_id
                   WHERE f.bobine_id = b.id AND p.statut <> 'rejete' AND f.films_utilises + f.films_endommages > 0) AS dernier_point
@@ -159,8 +170,7 @@ function bs_comparer(string $numero, ?array $erp, ?array $api, ?array $vue, arra
     }
     if ($api !== null) {
         $site_api = bc_champ($api, 'site');
-        $cles_erp = $erp !== null ? array_filter([bs_cle_site($erp['site']), bs_cle_site($erp['nom_emuci'])]) : $site['cles'];
-        if ($site_api !== null && $cles_erp && !in_array(bs_cle_site($site_api), $cles_erp, true)) $notes[] = "Dans Optotrace, à $site_api";
+        if ($site_api !== null && bs_site_id($site_api) !== (int)($erp['site_id'] ?? $site['id'])) $notes[] = "Dans Optotrace, à $site_api";
         $type_api = bc_champ($api, 'type');
         $type_erp = $erp !== null ? (bc_txt($erp['format']) ?? bc_txt($erp['type_code'])) : null;
         if ($type_api !== null && $type_erp !== null && strcasecmp($type_api, $type_erp) !== 0) $notes[] = "Type $type_erp dans l'ERP, $type_api dans Optotrace";
@@ -214,6 +224,7 @@ function bs_avancer(string $jeton): array {
         }
         if ($e['jours_faits'] >= count($e['jours'])) {
             $e['bobines'] = bs_choisir_bobines($e['site'], $e['portee'], $e['vues']);
+            $e['sites_vus'] = bs_sites_vus($e['vues']);
             $e['vues']    = array_intersect_key($e['vues'], array_flip($e['bobines']));
             $e['suite']   = 0;
         }
@@ -244,6 +255,7 @@ function bs_avancer(string $jeton): array {
             'heure'     => date('d/m/Y à H:i'),
             'jours'     => count($e['jours']),
             'jours_lus' => $e['jours_lus'],
+            'sites_vus' => array_slice($e['sites_vus'], 0, 60),
             'etats'     => array_count_values(array_column($e['lignes'], 'etat')),
             'lignes'    => $e['lignes'],
             'erreurs'   => array_map(fn($k, $n) => [(string)$k, $n], array_keys($e['erreurs']), $e['erreurs']),

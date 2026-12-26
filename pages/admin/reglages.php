@@ -885,6 +885,12 @@ function afficherStock(r) {
     texte('Écart : stock de l\'ERP moins stock d\'Optotrace. Positif, Optotrace a retiré des films que l\'ERP n\'a pas encore retirés ; négatif, l\'inverse.');
     texte('Dernière utilisation : dernière plaque connue d\'OptoPlate (pose, sinon mise à jour), ou dernier point journalier s\'il est plus récent.');
   }
+  // Rien d'OptoPlate sur ce site : montrer où il a vu des bobines, pour choisir le bon.
+  if (r.sites_vus.length && !r.sites_vus.some(([, erp]) => erp === r.site)) {
+    titre(`Où OptoPlate a vu des bobines depuis ${r.jours} jours`);
+    b.appendChild(tableau(['Site dans OptoPlate', 'Site dans l\'ERP', 'Bobines'], r.sites_vus.map(([o, erp, x]) => [o, erp === null ? {t: 'aucun', c: 'rg-non'} : erp, {t: nbFr(x), c: 'n'}])));
+    texte('Relancez l\'essai avec le site de l\'ERP indiqué : c\'est celui auquel l\'import OptoPlate rattache ces bobines.');
+  } else if (!r.sites_vus.length && r.jours_lus) texte(`OptoPlate n'a vu aucune bobine depuis ${r.jours} jours, tous sites confondus.`);
   if (r.jours_lus < r.jours) texte(`OptoPlate n'a répondu que pour ${nbFr(r.jours_lus)} jour${r.jours_lus > 1 ? 's' : ''} sur ${nbFr(r.jours)} : une bobine absente de l'ERP a pu passer inaperçue.`);
   r.erreurs.forEach(([m, x]) => texte(`Échec (${nbFr(x)} fois) : ${m}`));
 }
