@@ -43,7 +43,9 @@ function op_categorie_vers_type(?string $categorie): string {
     $c = mb_strtolower(trim((string)$categorie));
     if ($c === '') return 'AUTRE';
     $map = [
-        'VP'   => ['voiture particulière', 'voiture particuliere', 'camionnette', 'véhicule utilitaire', 'vehicule utilitaire', 'autocar', 'bus', 'autocar-bus'],
+        // Mini cars et chariots élévateurs : comptés en VP (décision du 26/12/2026).
+        'VP'   => ['voiture particulière', 'voiture particuliere', 'camionnette', 'véhicule utilitaire', 'vehicule utilitaire', 'autocar', 'bus', 'autocar-bus',
+                   'mini car', 'mini-car', 'minicar', 'chariot élévateur', 'chariot elevateur'],
         'CAM'  => ['camion', 'tracteur routier'],
         'SEMI' => ['semi-remorque routier', 'semi-remorque', 'semi remorque routier'],
         // Tricycles, quadricycles et scooters : déclarés en Moto par le coordinateur.
